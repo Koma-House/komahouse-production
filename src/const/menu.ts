@@ -20,6 +20,10 @@ export const toFaq = {
   title: "Faq",
   href: "/#faq",
 };
+export const toGoods = {
+  title: "Goods",
+  href: "/goods/",
+};
 
 // export const toPrivacy = {
 //   title: "プライバシーポリシー",
@@ -77,7 +81,7 @@ export const toInstagram = {
   isBlank: true,
 };
 
-export const menuData_main = [toTop, toConcept, toFacility, toAccess, toFaq];
+export const menuData_main = [toTop, toConcept, toFacility, toAccess, toGoods, toFaq];
 export const menuData_sub = [toLegal, toTeam, toPet, toAccommodation];
 export const menuData_Follow = [toYoutube, toInstagram];
 
