@@ -114,7 +114,9 @@ export const legalContent = `
                 サービス提供事業者<br class='--sp'/>・運営責任者
             </th>
             <td>
-                KOMA HOUSE　代表　佐野元洋
+                KOMA HOUSE<br />
+                （運営会社：IDSM合同会社）<br />
+                代表社員　佐野元洋
             </td>
         </tr>
         <tr>
@@ -124,7 +126,7 @@ export const legalContent = `
             <td>
                 〒292-0804<br />
                 千葉県木更津市文京２－６－６<br />
-                TEL : <a href="tel:090-7492-0871">090-7492-0871</a>
+                TEL : <a href="tel:0438-53-8020">0438-53-8020</a>
             </td>
         </tr>
         <tr>
@@ -166,7 +168,7 @@ export const legalContent = `
                 事業者メールアドレス
             </th>
             <td>
-                <a href="mailto:komahouse@tsukino-michikake.com" target='_blank' rel='noopener noreferrer'>komahouse@tsukino-michikake.com</a>
+                <a href="mailto:contact@koma-house.com" target='_blank' rel='noopener noreferrer'>contact@koma-house.com</a>
             </td>
         </tr>
         <tr>
