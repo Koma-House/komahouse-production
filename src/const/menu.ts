@@ -80,9 +80,14 @@ export const toInstagram = {
   href: "https://www.instagram.com/komahouse_/",
   isBlank: true,
 };
+export const toNote = {
+  title: "note",
+  href: "https://note.com/idsm_chiba",
+  isBlank: true,
+};
 
 export const menuData_main = [toTop, toConcept, toFacility, toAccess, toGoods, toFaq];
 export const menuData_sub = [toLegal, toTeam, toPet, toAccommodation];
-export const menuData_Follow = [toYoutube, toInstagram];
+export const menuData_Follow = [toYoutube, toInstagram, toNote];
 
 export const toReserve = "https://komahouse.airhost.co/ja";
