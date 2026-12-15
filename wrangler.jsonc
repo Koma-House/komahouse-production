@@ -1,8 +1,24 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "komahouse",
+  "main": "worker/index.js",
   "compatibility_date": "2026-12-01",
+  // サイト本体は静的ファイル(dist)。/dayuse/api/* だけ worker/index.js（日帰り予約API）が処理する
   "assets": {
-    "directory": "./dist"
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/dayuse/api/*"]
+  },
+  // 日帰り予約の保存先（Durable Object / SQLite）
+  "durable_objects": {
+    "bindings": [{ "name": "BOOKINGS", "class_name": "BookingStore" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BookingStore"] }],
+  "vars": {
+    // fincode の接続先: "test"（テスト環境）または "live"（本番環境）
+    "FINCODE_ENV": "test",
+    // 決済手段: "Card" または "Card,Paypay"
+    "PAY_TYPES": "Card",
+    "SITE_ORIGIN": "https://koma-house.com"
   }
 }
