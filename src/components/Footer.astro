@@ -1,9 +1,15 @@
 ---
 import MainNav from "./MainNav.astro";
 import Cta from "./Cta.astro";
+
+interface Props {
+    hideCta?: boolean;
+}
+
+const { hideCta = false } = Astro.props;
 ---
 
 <footer class="footer">
-    <Cta />
+    {!hideCta && <Cta />}
     <MainNav type="footer" label="Footer Navigation" />
 </footer>

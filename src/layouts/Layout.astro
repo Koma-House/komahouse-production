@@ -10,9 +10,10 @@ interface Props {
 	title?: string;
 	description?: string;
 	ogType?: 'website' | 'article';
+	hideCta?: boolean;
 }
 
-const { title, description: pageDescription, ogType = 'website', } = Astro.props;
+const { title, description: pageDescription, ogType = 'website', hideCta = false, } = Astro.props;
 
 const baseDescription = "人・自然・創造が呼び合い、新しい物語が生まれる。古民家の時間と記憶を受け継ぐ一棟貸切宿の新ブランド「KOMA HOUSE（呼間）」。千葉県木更津市に2026年7月オープン予定。";
 const description = pageDescription ? pageDescription : baseDescription;
@@ -75,7 +76,7 @@ const ogp = "https://koma-house.com/OGP.png";
 		<main id="pageWrapper">
 			<slot />
 		</main>
-		<Footer />
+		<Footer hideCta={hideCta} />
 	</body>
 </html>
 
