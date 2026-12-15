@@ -1,0 +1,227 @@
+---
+import Layout from "../../layouts/Layout.astro";
+import "../../styles/dayuse.sass";
+
+const sections = [
+    { id: "plan", index: "1", title: "プラン内容", titleEn: "Plan" },
+    { id: "reserve", index: "2", title: "空き状況・ご予約", titleEn: "Reservation" },
+    { id: "notes", index: "3", title: "ご利用にあたって", titleEn: "Notes" },
+    { id: "policy", index: "4", title: "キャンセル規定・特商法", titleEn: null },
+];
+---
+
+<Layout title="日帰り予約" description="古民家の一棟貸切宿 KOMA HOUSE（千葉県木更津市）を、日中まるごと貸し切る日帰りプラン。10:00〜22:00・1日1組。空き状況の確認とご予約はこちらから。">
+	<article id="pageContainer" class="dayuse" data-pageId="dayuse">
+        <section class="pageHeading">
+            <h1>Day Use</h1>
+            <p>日帰り予約</p>
+        </section>
+        <div class="dayuse_wrapper">
+            <div class="dayuse_sections">
+
+                <section class="dayuse_section">
+                    <div class="dayuse_anchor" id="plan"></div>
+                    <h2>1. プラン内容 / Plan</h2>
+                    <div class="dayuse_block">
+                        <p>
+                            KOMA HOUSEを、日中まるごと貸し切る日帰りプランです。<br class="--pc" />
+                            みんなで料理をして、庭で火を囲み、縁側でひと休み。泊まらなくても、古民家の時間をゆっくり過ごせます。
+                        </p>
+                        <table>
+                            <tr>
+                                <th>ご利用時間</th>
+                                <td>10:00〜22:00（1日1組・一棟貸切）</td>
+                            </tr>
+                            <tr>
+                                <th>料金</th>
+                                <td>
+                                    平日　50,000円<br />
+                                    土・日・祝日　70,000円<br />
+                                    <small>※ 1組あたり・税込</small>
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>アーリーチェックイン</th>
+                                <td>
+                                    1時間につき 5,000円<br />
+                                    <small>※ 最大2時間（8:00から）。ご予約時にお選びください。</small>
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>ご利用いただけるもの</th>
+                                <td>
+                                    キッチン・調理器具・食器／BBQセット／プロジェクター／レコードプレーヤー／Wi-Fi／駐車場<br />
+                                    サウナ・水風呂などの館内設備も、追加料金なしでご利用いただけます。
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>お食事</th>
+                                <td>ご提供はありません。食材・お飲み物はお持ち込みください。</td>
+                            </tr>
+                            <tr>
+                                <th>寝具</th>
+                                <td>ご利用いただけません（ご宿泊はできません）。</td>
+                            </tr>
+                            <tr>
+                                <th>ご予約の受付</th>
+                                <td>ご利用日の14日前から3日前まで</td>
+                            </tr>
+                        </table>
+                    </div>
+                </section>
+
+                <section class="dayuse_section">
+                    <div class="dayuse_anchor" id="reserve"></div>
+                    <h2>2. 空き状況・ご予約 / Reservation</h2>
+                    <div class="dayuse_block">
+                        <p class="duNotice js--none" id="du-message" role="status"></p>
+                        <div id="du-loading" class="duLoading">空き状況を確認しています…</div>
+
+                        <div id="du-booking" class="js--none">
+                            <p>ご希望の日をお選びください。</p>
+                            <div class="duCal">
+                                <div class="duCal_head" aria-hidden="true">
+                                    <span>月</span><span>火</span><span>水</span><span>木</span><span>金</span><span>土</span><span>日</span>
+                                </div>
+                                <div class="duCal_grid" id="du-calendar"></div>
+                                <p class="duCal_legend">○ ご予約いただけます　× 満室・受付終了</p>
+                            </div>
+
+                            <form class="duForm js--none" id="du-form" novalidate>
+                                <dl>
+                                    <div class="duForm_row">
+                                        <dt>ご利用日</dt>
+                                        <dd><output id="du-date-label" class="duForm_value"></output></dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="du-early">アーリーチェックイン</label></dt>
+                                        <dd>
+                                            <select id="du-early" name="earlyHours">
+                                                <option value="0">なし（10:00から）</option>
+                                                <option value="1">9:00から（+5,000円）</option>
+                                                <option value="2">8:00から（+10,000円）</option>
+                                            </select>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="du-guests">ご利用人数</label></dt>
+                                        <dd>
+                                            <input id="du-guests" name="guests" type="number" inputmode="numeric" min="1" max="30" required /> <span>名</span>
+                                            <p class="duForm_error" data-error="guests"></p>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="du-name">お名前</label></dt>
+                                        <dd>
+                                            <input id="du-name" name="name" type="text" autocomplete="name" maxlength="60" required />
+                                            <p class="duForm_error" data-error="name"></p>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="du-email">メールアドレス</label></dt>
+                                        <dd>
+                                            <input id="du-email" name="email" type="email" autocomplete="email" maxlength="254" required />
+                                            <p class="duForm_error" data-error="email"></p>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="du-phone">電話番号</label></dt>
+                                        <dd>
+                                            <input id="du-phone" name="phone" type="tel" autocomplete="tel" maxlength="20" required />
+                                            <p class="duForm_error" data-error="phone"></p>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="du-note">ご要望・ご質問<small>（任意）</small></label></dt>
+                                        <dd><textarea id="du-note" name="note" rows="3" maxlength="500"></textarea></dd>
+                                    </div>
+                                    <div class="duForm_row --total">
+                                        <dt>お支払い金額</dt>
+                                        <dd><output id="du-total" class="duForm_value"></output> <small>（税込）</small></dd>
+                                    </div>
+                                </dl>
+                                <label class="duForm_agree">
+                                    <input type="checkbox" id="du-agree" name="agree" />
+                                    <span>「ご利用にあたって」「キャンセル規定」および<a href="/terms-policies/#team" target="_blank" rel="noopener noreferrer">利用規約</a>に同意します。</span>
+                                </label>
+                                <p class="duForm_error" data-error="agree"></p>
+                                <p class="duForm_error" data-error="form"></p>
+                                <button type="submit" class="mainButton --bg_black --border_black duForm_submit" id="du-submit">お支払いへ進む</button>
+                                <p class="duForm_note">
+                                    お支払いは、決済サービス「fincode byGMO」の画面で行います。カード情報が当サイトに保存されることはありません。<br />
+                                    お支払いの完了をもって、ご予約の確定となります。
+                                </p>
+                            </form>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="dayuse_section">
+                    <div class="dayuse_anchor" id="notes"></div>
+                    <h2>3. ご利用にあたって / Notes</h2>
+                    <div class="dayuse_block">
+                        <ol>
+                            <li>ご利用時間は10:00〜22:00です。22:00までにご退出ください。</li>
+                            <li>入室方法は、ご利用日の前日までにメールでご案内します。</li>
+                            <li>BBQ・焚き火は、デッキ奥の砂利スペースでのみご利用いただけます。室内・デッキ上での火気の使用はできません。</li>
+                            <li>建物内は全面禁煙です。</li>
+                            <li>住宅地の中にあります。屋外での大きな声や音楽は、時間帯にかかわらずお控えください。</li>
+                            <li>ペットの同伴をご希望の場合は、ご予約の前にお問い合わせください。</li>
+                            <li>ご利用にあたっては、当施設の<a href="/terms-policies/#team">利用規約</a>が適用されます。</li>
+                        </ol>
+                    </div>
+                </section>
+
+                <section class="dayuse_section">
+                    <div class="dayuse_anchor" id="policy"></div>
+                    <h2>4. キャンセル規定・特定商取引法に基づく表記</h2>
+                    <div class="dayuse_block">
+                        <table>
+                            <tr>
+                                <th>キャンセル規定</th>
+                                <td>
+                                    ご利用日の7日前まで：全額を返金いたします。<br />
+                                    ご利用日の6日前以降：返金はいたしかねます。<br />
+                                    <small>※ キャンセルは、メール（<a href="mailto:contact@koma-house.com">contact@koma-house.com</a>）でご連絡ください。</small><br />
+                                    <small>※ 台風などの災害時は、個別にご相談ください。</small>
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>販売事業者</th>
+                                <td>
+                                    KOMA HOUSE（運営会社：IDSM合同会社）<br />
+                                    <small>所在地・連絡先などは「<a href="/terms-policies/#legal">特定商取引</a>」のページをご覧ください。</small>
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>販売価格</th>
+                                <td>このページの「プラン内容」に表示（消費税込み）</td>
+                            </tr>
+                            <tr>
+                                <th>代金の支払時期・方法</th>
+                                <td>ご予約時にクレジットカードで事前決済<br /><small>※ 現金でのお支払いはできません。</small></td>
+                            </tr>
+                            <tr>
+                                <th>サービス提供時期</th>
+                                <td>ご予約いただいたご利用日の当日</td>
+                            </tr>
+                        </table>
+                    </div>
+                </section>
+            </div>
+
+            <nav class="dayuse_nav" aria-label="Day Use Navigation">
+                <ul>
+                    {sections.map((item) => (
+                        <li><a href={`#${item.id}`}>{item.index}. {item.title}</a></li>
+                    ))}
+                </ul>
+            </nav>
+        </div>
+    </article>
+</Layout>
+
+<script>
+import { dayuse_init } from "../../scripts/page.dayuse";
+dayuse_init();
+</script>
