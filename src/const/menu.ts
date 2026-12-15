@@ -91,3 +91,4 @@ export const menuData_sub = [toLegal, toTeam, toPet, toAccommodation];
 export const menuData_Follow = [toYoutube, toInstagram, toNote];
 
 export const toReserve = "https://komahouse.airhost.co/ja";
+export const toDayuse = "/dayuse/";

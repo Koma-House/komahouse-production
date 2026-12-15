@@ -1,0 +1,55 @@
+---
+import Layout from "../../layouts/Layout.astro";
+import "../../styles/dayuse.sass";
+---
+
+<Layout title="ご予約ありがとうございます">
+	<article id="pageContainer" class="dayuse" data-pageId="dayuse">
+        <section class="pageHeading">
+            <h1>Thank you</h1>
+            <p>ご予約ありがとうございます</p>
+        </section>
+        <div class="dayuse_wrapper --single">
+            <div class="dayuse_sections">
+                <section class="dayuse_section js--none" id="du-thanks">
+                    <h2>日帰りプランのご予約が確定しました</h2>
+                    <div class="dayuse_block">
+                        <p>
+                            お支払いの完了を確認しました。<span id="du-t-email"></span> 宛に、決済完了のメールをお送りしています。<br />
+                            入室方法は、ご利用日の前日までにメールでご案内します。
+                        </p>
+                        <table>
+                            <tr><th>予約番号</th><td id="du-t-id"></td></tr>
+                            <tr><th>お名前</th><td id="du-t-name"></td></tr>
+                            <tr><th>ご利用日</th><td id="du-t-date"></td></tr>
+                            <tr><th>ご利用時間</th><td id="du-t-time"></td></tr>
+                            <tr><th>ご利用人数</th><td id="du-t-guests"></td></tr>
+                            <tr><th>お支払い金額</th><td id="du-t-amount"></td></tr>
+                        </table>
+                        <p>
+                            ご予約内容の変更・キャンセルは、予約番号を添えて
+                            <a href="mailto:contact@koma-house.com">contact@koma-house.com</a> までご連絡ください。<br />
+                            当日お会いできることを、楽しみにしております。
+                        </p>
+                        <p><a class="mainButton --bg_black --border_black" href="/">トップページへ</a></p>
+                    </div>
+                </section>
+                <section class="dayuse_section js--none" id="du-thanks-fallback">
+                    <h2>ご予約内容を表示できませんでした</h2>
+                    <div class="dayuse_block">
+                        <p>
+                            お支払いがお済みの場合は、決済完了のメールをご確認ください。<br />
+                            ご不明な点は <a href="mailto:contact@koma-house.com">contact@koma-house.com</a> までご連絡ください。
+                        </p>
+                        <p><a class="mainButton --bg_black --border_black" href="/dayuse/">日帰り予約のページへ</a></p>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </article>
+</Layout>
+
+<script>
+import { dayuseThanks_init } from "../../scripts/page.dayuse";
+dayuseThanks_init();
+</script>

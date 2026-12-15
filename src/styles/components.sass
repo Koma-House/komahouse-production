@@ -321,19 +321,26 @@ button:has(.hoverText):hover
             fill: currentColor
             width: 100%
             height: auto
-    .header_cta
-        padding-right: 2em
-        padding-left: 2em
-        text-align: center
+    .header_ctas
         position: absolute
         right: 0
+        +f.flex(cen, end)
+        gap: 10rem
+        +f.sp
+            gap: 5rem
+    .header_cta
+        padding-right: 1.6em
+        padding-left: 1.6em
+        text-align: center
         border-color: currentColor
+        white-space: nowrap
         +f.font(14, 120, 9, M)
         +f.sp
-            font-size: 13rem
+            font-size: 11rem
+            letter-spacing: 0.04em
             padding-top: 0.4em
-            padding-right: 1.6em
-            padding-left: 1.6em
+            padding-right: 1em
+            padding-left: 1em
             span.--pc
                 display: none
     .hamburgerButton

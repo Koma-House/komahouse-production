@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="robots" content="noindex, nofollow" />
+<title>日帰り予約 管理 | KOMA HOUSE</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 4vw 60px; background: #fef6f3; color: #333; font: 15px/1.7 "Hiragino Sans", "Yu Gothic", sans-serif; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 32px 0 10px; }
+  p { margin: 6px 0; }
+  .muted { color: #777; font-size: 13px; }
+  input, button { font: inherit; padding: 7px 12px; border: 1px solid #b9b0ab; border-radius: 4px; background: #fff; color: #333; }
+  button { cursor: pointer; background: #333; color: #fff; border-color: #333; }
+  button.sub { background: #fff; color: #333; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+  .status { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+  .chip { border: 1px solid #b9b0ab; border-radius: 99px; padding: 2px 12px; font-size: 13px; background: #fff; }
+  .chip.ng { border-color: #a3341f; color: #a3341f; }
+  .tablewrap { overflow-x: auto; background: #fff; border: 1px solid #ddd3cd; border-radius: 6px; }
+  table { border-collapse: collapse; width: 100%; min-width: 860px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid #eee5e0; vertical-align: top; font-size: 14px; }
+  th { font-weight: 600; background: #faf3ef; white-space: nowrap; }
+  td.num { white-space: nowrap; }
+  .st-confirmed { color: #1d6b3a; font-weight: 600; }
+  .st-pending { color: #8a6500; }
+  .st-canceled { color: #999; }
+  .st-paid_conflict { color: #a3341f; font-weight: 600; }
+  #msg { color: #a3341f; }
+  .hide { display: none; }
+</style>
+</head>
+<body>
+<h1>KOMA HOUSE 日帰り予約 管理</h1>
+<p class="muted">予約の一覧、キャンセル時の日付の解放、手動ブロック（電話予約・メンテナンスなど）ができます。</p>
+
+<div id="login">
+  <div class="row">
+    <label for="token">合言葉（Cloudflare に設定した ADMIN_TOKEN）</label>
+    <input id="token" type="password" autocomplete="off" />
+    <button id="btn-login" type="button">表示する</button>
+  </div>
+</div>
+<p id="msg" role="alert"></p>
+
+<div id="main" class="hide">
+  <div class="status" id="status"></div>
+
+  <h2>予約一覧</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>利用日</th><th>状態</th><th>時間</th><th>お名前</th><th>人数</th><th>金額</th><th>連絡先</th><th>備考</th><th>予約番号</th><th></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <p class="muted">※「キャンセル」はこの予約システム上で日付を空けるだけです。返金は fincode の管理画面で行ってください。</p>
+
+  <h2>手動ブロック</h2>
+  <p class="muted">オンライン以外で受けた予約や、メンテナンスの日を塞ぎます（AirHost にも前夜・当夜のブロックとして連携されます）。</p>
+  <div class="row">
+    <input id="block-date" type="date" />
+    <input id="block-note" type="text" placeholder="メモ（任意）" size="28" />
+    <button id="btn-block" type="button" class="sub">この日をブロック</button>
+  </div>
+
+  <h2>AirHost に登録するカレンダーURL</h2>
+  <p><code id="ical-url"></code></p>
+</div>
+
+<script>
+(function () {
+  var API = "/dayuse/api/admin";
+  var $ = function (id) { return document.getElementById(id); };
+  var token = "";
+  try { token = sessionStorage.getItem("du-admin") || ""; } catch (e) {}
+  var LABEL = { confirmed: "確定", pending: "決済待ち", canceled: "キャンセル", paid_conflict: "要対応（決済済・日付重複）" };
+  var esc = function (s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); };
+
+  function call(path, opt) {
+    opt = opt || {};
+    opt.headers = { authorization: "Bearer " + token, "content-type": "application/json" };
+    return fetch(API + path, opt).then(function (r) { return r.json().then(function (d) { d.httpStatus = r.status; return d; }); });
+  }
+
+  function load() {
+    $("msg").textContent = "";
+    call("/bookings").then(function (d) {
+      if (!d.ok) { $("msg").textContent = d.httpStatus === 401 ? "合言葉が違うか、ADMIN_TOKEN が未設定です。" : "読み込みに失敗しました。"; return; }
+      try { sessionStorage.setItem("du-admin", token); } catch (e) {}
+      $("login").classList.add("hide"); $("main").classList.remove("hide");
+      var s = d.status;
+      $("status").innerHTML =
+        '<span class="chip' + (s.ready ? "" : " ng") + '">' + (s.ready ? "予約受付: 稼働中" : "予約受付: 準備中") + "</span>" +
+        '<span class="chip' + (s.mode === "live" ? "" : " ng") + '">fincode: ' + (s.mode === "live" ? "本番環境" : "テスト環境") + "</span>" +
+        '<span class="chip' + (s.fincodeKey ? "" : " ng") + '">fincodeキー: ' + (s.fincodeKey ? "設定済み" : "未設定") + "</span>" +
+        '<span class="chip' + (s.airhostEvents === null || s.airhostEvents === "error" ? " ng" : "") + '">AirHost連携: ' + (s.airhostEvents === null ? "未設定" : s.airhostEvents === "error" ? "取得エラー" : "取得OK（今後の予約・ブロック " + s.airhostEvents + " 件）") + "</span>" +
+        '<span class="chip">通知: ' + (s.notify ? "設定済み" : "未設定") + "</span>";
+      $("rows").innerHTML = d.bookings.map(function (b) {
+        var start = 10 - (b.early_hours || 0);
+        return "<tr><td class='num'>" + esc(b.date) + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + start + ":00〜22:00</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone) + "<br>" + esc(b.email) + "</td><td>" + esc(b.note) + "</td><td class='num'>" + esc(b.id) + "</td><td>" +
+          (b.status === "confirmed" ? "<button class='sub' data-cancel='" + esc(b.id) + "' data-label='" + esc(b.date + " " + (b.name || "")) + "'>キャンセル</button>" : "") + "</td></tr>";
+      }).join("") || "<tr><td colspan='10' class='muted'>予約はまだありません。</td></tr>";
+    }).catch(function () { $("msg").textContent = "通信エラーが発生しました。"; });
+  }
+
+  $("btn-login").addEventListener("click", function () { token = $("token").value.trim(); load(); });
+  $("token").addEventListener("keydown", function (e) { if (e.key === "Enter") { token = $("token").value.trim(); load(); } });
+  $("rows").addEventListener("click", function (e) {
+    var id = e.target && e.target.getAttribute && e.target.getAttribute("data-cancel");
+    if (!id) return;
+    var btn = e.target;
+    if (btn.getAttribute("data-armed") !== "1") { btn.setAttribute("data-armed", "1"); btn.textContent = "もう一度押すと確定"; return; }
+    call("/cancel", { method: "POST", body: JSON.stringify({ id: id }) }).then(load);
+  });
+  $("btn-block").addEventListener("click", function () {
+    var date = $("block-date").value;
+    if (!date) { $("msg").textContent = "ブロックする日を選んでください。"; return; }
+    call("/block", { method: "POST", body: JSON.stringify({ date: date, note: $("block-note").value }) }).then(function (d) {
+      if (!d.ok) { $("msg").textContent = d.message || "ブロックできませんでした。"; return; }
+      $("block-note").value = ""; load();
+    });
+  });
+  $("ical-url").textContent = location.origin + "/dayuse/api/calendar.ics";
+  if (token) load();
+})();
+</script>
+</body>
+</html>
