@@ -193,6 +193,10 @@
         border-color: v.$black
         .duCal_date
             color: inherit
+        // 選択中のマスにカーソルを重ねても、白地に白文字にならないようにする
+        @media (hover: hover) and (pointer: fine)
+            &:hover:not(:disabled)
+                background-color: v.$black
     .duCal_legend
         margin-top: 0.8em
         font-size: 0.85em
