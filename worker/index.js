@@ -6,8 +6,14 @@
 // 必要なシークレット（Cloudflare ダッシュボード > komahouse > 設定 > 変数とシークレット）:
 //   FINCODE_SECRET_KEY  fincode のシークレットキー（FINCODE_ENV に合わせてテスト用／本番用）
 //   AIRHOST_ICAL_URL    AirHost の iCal エクスポートURL（宿泊予約の取り込み用）
+//   MAIL_WEBHOOK_URL    メール送信用スクリプト（Google Apps Script のウェブアプリ）のURL
+//   MAIL_WEBHOOK_SECRET メール送信用スクリプトと共有する合言葉
 //   ADMIN_TOKEN         管理ページ /dayuse/admin/ 用の合言葉（任意）
 //   NOTIFY_WEBHOOK_URL  予約通知の送信先（Google Chat / Slack / Discord の Webhook URL、任意）
+//
+// 予約の流れ:
+//   予約フォーム → fincode で決済 → 確定 → 予約完了メール（予約内容・規約・利用者名簿フォームのURL）
+//   → 利用日の前日 10:00 に前日メール（施設利用案内・入室方法）。送信に失敗したら10分おきに再送する。
 //
 // RemoteLOCK（玄関の暗証番号）は、RemoteLOCK クラウドの「iCal連携」でつなぐ。
 //   /dayuse/api/lock.ics?k=<鍵> を RemoteLOCK に登録すると、確定した予約ごとに
@@ -28,6 +34,12 @@ const DEFAULTS = {
   HOLD_MINUTES: 30, // 決済画面の有効時間（この間は日付を仮押さえ）
   REFUND_DAYS: 7,
   MAX_GUESTS: 30,
+  PET_FEE: 2000, // ペット（犬）1頭あたり
+  PET_FEE_LARGE: 3000, // 体重10kg以上は1頭あたり
+  PET_MAX: 5, // 合計5頭まで
+  PET_LARGE_MAX: 2, // うち10kg以上は2頭まで
+  REMIND_HOUR: 10, // 前日メールを送る時刻（利用日の前日・日本時間）
+  MAIL_RETRY_MIN: 10, // 自動メールの送信に失敗したとき、やり直すまでの分数
   LOCK_LEAD_MIN: 30, // 暗証番号は利用開始の30分前から有効（10:00開始なら 9:30）
   LOCK_TRAIL_MIN: 30, // 暗証番号は利用終了の30分後まで有効（22:00終了なら 22:30）
 };
@@ -56,6 +68,8 @@ function config(env) {
   c.PAY_TYPES = String(env.PAY_TYPES || "Card").split(",").map((s) => s.trim()).filter((s) => ["Card", "Paypay"].includes(s));
   if (!c.PAY_TYPES.length) c.PAY_TYPES = ["Card"];
   c.SITE_ORIGIN = (env.SITE_ORIGIN || "https://koma-house.com").replace(/\/$/, "");
+  c.CONTACT_EMAIL = env.CONTACT_EMAIL || "info@koma-house.com"; // 予約関係の窓口
+  c.NOTIFY_EMAIL = env.NOTIFY_EMAIL === undefined ? c.CONTACT_EMAIL : env.NOTIFY_EMAIL; // 自動メールの控え（BCC）。空にすると送らない
   return c;
 }
 
@@ -80,9 +94,9 @@ const fincodeDateTime = (ms) => {
   return `${d.getUTCFullYear()}/${pad(d.getUTCMonth() + 1)}/${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
 };
 
-export function priceFor(ymd, earlyHours, c = DEFAULTS) {
+export function priceFor(ymd, earlyHours, c = DEFAULTS, petsSmall = 0, petsLarge = 0) {
   const base = isHolidayRate(ymd) ? c.PRICE_HOLIDAY : c.PRICE_WEEKDAY;
-  return base + earlyHours * c.EARLY_PER_HOUR;
+  return base + earlyHours * c.EARLY_PER_HOUR + petsSmall * c.PET_FEE + petsLarge * c.PET_FEE_LARGE;
 }
 
 // ---------------------------------------------------------------- iCal
@@ -192,6 +206,24 @@ export class BookingStore extends DurableObject {
     )`);
     this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_active_date ON bookings(date) WHERE status IN ${ACTIVE}`);
     this.sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    // あとから追加した列（既存のデータを残したまま足す）
+    let have = null;
+    try { have = new Set(this.sql.exec("PRAGMA table_info(bookings)").toArray().map((r) => r.name)); } catch (_) { /* 下の ALTER に任せる */ }
+    for (const [name, def] of [
+      ["address", "TEXT"], ["pets_small", "INTEGER NOT NULL DEFAULT 0"], ["pets_large", "INTEGER NOT NULL DEFAULT 0"],
+      ["confirm_mail_at", "INTEGER"], ["remind_mail_at", "INTEGER"], ["mail_attempts", "INTEGER NOT NULL DEFAULT 0"], ["mail_error", "TEXT"],
+      ["roster_done_at", "INTEGER"],
+    ]) {
+      if (have && have.has(name)) continue;
+      try { this.sql.exec(`ALTER TABLE bookings ADD COLUMN ${name} ${def}`); } catch (_) { /* すでにある */ }
+    }
+    // 利用者名簿（予約ごとに、利用者全員の氏名・住所・電話番号）
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS guests (
+      booking_id TEXT NOT NULL, idx INTEGER NOT NULL,
+      name TEXT NOT NULL, address TEXT NOT NULL, phone TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (booking_id, idx)
+    )`);
   }
 
   // RemoteLOCK 用フィードの鍵（URLに付ける合言葉）。初回に自動で作り、以後は同じものを使う。
@@ -204,7 +236,7 @@ export class BookingStore extends DurableObject {
   }
 
   ready() {
-    return Boolean(this.env.FINCODE_SECRET_KEY && this.env.AIRHOST_ICAL_URL);
+    return Boolean(this.env.FINCODE_SECRET_KEY && this.env.AIRHOST_ICAL_URL && this.mailReady());
   }
 
   async fetch(request) {
@@ -218,6 +250,7 @@ export class BookingStore extends DurableObject {
       if (path === "/booking" && request.method === "GET") return await this.handleBooking(url);
       if (path === "/calendar.ics" && request.method === "GET") return this.handleIcal();
       if (path === "/lock.ics" && request.method === "GET") return this.handleLockIcal(url);
+      if (path === "/roster") return await this.handleRoster(url, request);
       if (path.startsWith("/admin/")) return await this.handleAdmin(path, request);
       return json({ ok: false, error: "not_found" }, 404);
     } catch (err) {
@@ -290,7 +323,8 @@ export class BookingStore extends DurableObject {
         }
       }
       const fresh = this.get(b.id);
-      await this.notify(`【日帰り予約が確定しました】${fresh.date}（${fresh.early_hours ? `${this.cfg.START_HOUR - fresh.early_hours}:00` : `${this.cfg.START_HOUR}:00`}〜${this.cfg.END_HOUR}:00）\n${fresh.name} 様／${fresh.guests}名／${fresh.amount.toLocaleString("ja-JP")}円\nTEL ${fresh.phone}／${fresh.email}\n予約番号 ${fresh.id}${fresh.note ? `\n備考: ${fresh.note}` : ""}`);
+      await this.notify(`【日帰り予約が確定しました】${fresh.date}（${fresh.early_hours ? `${this.cfg.START_HOUR - fresh.early_hours}:00` : `${this.cfg.START_HOUR}:00`}〜${this.cfg.END_HOUR}:00）\n${fresh.name} 様／${fresh.guests}名／${this.petsLabel(fresh)}／${fresh.amount.toLocaleString("ja-JP")}円\nTEL ${fresh.phone}／${fresh.email}\n${fresh.address || ""}\n予約番号 ${fresh.id}${fresh.note ? `\n備考: ${fresh.note}` : ""}`);
+      await this.kick(); // 予約完了メールを送る（アラームで実行。失敗したら自動で再送）
       return "confirmed";
     }
     if (pay.state === "unpaid" && b.status === "pending" && b.expires_at && b.expires_at < now) {
@@ -325,6 +359,181 @@ export class BookingStore extends DurableObject {
     } catch (err) { console.error("notify failed", err); }
   }
 
+  // ------------------------------------------------------------ 自動メール
+  mailReady() {
+    return Boolean(this.env.MAIL_WEBHOOK_URL && this.env.MAIL_WEBHOOK_SECRET);
+  }
+
+  // 送信用スクリプト（Google Apps Script）に渡して、info@ から送ってもらう
+  async sendMail({ to, subject, text }) {
+    const c = this.cfg;
+    const res = await fetch(this.env.MAIL_WEBHOOK_URL, {
+      method: "POST",
+      redirect: "follow",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ secret: this.env.MAIL_WEBHOOK_SECRET, to, bcc: c.NOTIFY_EMAIL || undefined, subject, text, name: "KOMA HOUSE", replyTo: c.CONTACT_EMAIL }),
+    });
+    const raw = await res.text();
+    let data = null;
+    try { data = JSON.parse(raw); } catch (_) { /* JSON 以外（エラーページなど） */ }
+    if (!res.ok || !data || data.ok !== true) throw new Error(`mail relay ${res.status}: ${(data && data.error) || raw.replace(/\s+/g, " ").slice(0, 160)}`);
+  }
+
+  petsLabel(b) {
+    const s = b.pets_small || 0, l = b.pets_large || 0;
+    if (!s && !l) return "ペットなし";
+    return `犬${s + l}頭（${[s ? `10kg未満 ${s}頭` : "", l ? `10kg以上 ${l}頭` : ""].filter(Boolean).join("、")}）`;
+  }
+  rosterUrl(b) { return `${this.cfg.SITE_ORIGIN}/dayuse/guests/?b=${b.id}&k=${b.token}`; }
+  dateJa(ymd) { return `${+ymd.slice(0, 4)}年${+ymd.slice(5, 7)}月${+ymd.slice(8, 10)}日（${"日月火水木金土"[dowOf(ymd)]}）`; }
+  summaryLines(b) {
+    const c = this.cfg;
+    return [
+      `予約番号：${b.id}`,
+      `ご利用日：${this.dateJa(b.date)}`,
+      `チェックイン：${c.START_HOUR - b.early_hours}:00${b.early_hours ? "（アーリーチェックイン）" : ""}`,
+      `チェックアウト：${c.END_HOUR}:00`,
+      `ご利用人数：${b.guests}名`,
+      `ペット：${this.petsLabel(b).replace("ペットなし", "なし")}`,
+    ];
+  }
+  signature() {
+    const c = this.cfg;
+    return ["――――――――――――", "KOMA HOUSE（呼間）", "千葉県木更津市文京2丁目6番6号", c.CONTACT_EMAIL, "https://koma-house.com/"];
+  }
+  static get ROSTER_NOTICE() { return "当施設は旅館業に基づき営業しているため日帰り利用の場合でも利用者全員の情報入力をお願いしており、チェックインまでに完了するようお願いします。"; }
+
+  // 予約完了メール
+  confirmMail(b) {
+    const c = this.cfg, o = "https://koma-house.com";
+    const hasPets = (b.pets_small || 0) + (b.pets_large || 0) > 0;
+    const lines = [
+      `${b.name} 様`, "",
+      "このたびは、KOMA HOUSE 日帰りプランをご予約いただき、ありがとうございます。",
+      "お支払いの完了を確認し、下記の内容でご予約が確定しました。", "",
+      "■ ご予約内容",
+      ...this.summaryLines(b),
+      `お支払い金額：${b.amount.toLocaleString("ja-JP")}円（税込・お支払い済み）`, "",
+      "■ ご利用者全員の情報入力のお願い",
+      BookingStore.ROSTER_NOTICE,
+      "下記のフォームから、ご利用者全員の氏名・住所・電話番号をご入力ください。",
+      this.rosterUrl(b), "",
+    ];
+    if (hasPets) lines.push(
+      "■ ペット同伴について",
+      "ペット同伴規約をご確認のうえ、同意書などの必要書類を、ご利用日の前日までにご提出ください。",
+      `${o}/legal/pet-policy/`, "",
+    );
+    lines.push(
+      "■ 規約・ご案内",
+      `利用規約：${o}/terms-policies/#team`,
+      `ペット同伴規約：${o}/terms-policies/#pet`,
+      `キャンセル規定・特定商取引法に基づく表記：${o}/dayuse/#policy`,
+      `施設利用案内：${o}/legal/guide/`,
+      "※ 施設利用案内には、ご宿泊のお客様向けの内容も含まれます。日帰りプランのご利用時間は上記のとおりで、寝具はご利用いただけません。", "",
+      "■ 入室方法について",
+      "入室方法と玄関の暗証番号は、ご利用日の前日にメールでご案内します。", "",
+      "■ キャンセルについて",
+      `ご利用日の${c.REFUND_DAYS}日前まで：全額返金／${c.REFUND_DAYS - 1}日前以降：返金はありません`,
+      `キャンセルやご変更は、このメールへの返信、または ${c.CONTACT_EMAIL} までご連絡ください。`, "",
+      ...this.signature(),
+    );
+    return { to: b.email, subject: `【KOMA HOUSE】日帰りプランのご予約が確定しました（${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日）`, text: lines.join("\n") };
+  }
+
+  // 前日メール（施設利用案内の再送・入室方法）
+  remindMail(b) {
+    const c = this.cfg, o = "https://koma-house.com";
+    const today = todayJst();
+    const md = `${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日`;
+    const dayWord = b.date <= today ? "本日" : b.date === addDays(today, 1) ? "明日" : ""; // 管理ページから早めに送ったときは日付で書く
+    const lines = [
+      `${b.name} 様`, "",
+      dayWord ? `${dayWord}は、KOMA HOUSE 日帰りプランのご利用日です。ご来館をお待ちしております。` : `${md}のKOMA HOUSE 日帰りプランのご利用について、ご案内いたします。ご来館をお待ちしております。`, "",
+      "■ ご予約内容",
+      ...this.summaryLines(b), "",
+      "■ 入室方法",
+      "玄関ドアのスマートロックに暗証番号を入力して解錠し、ご入室ください。",
+      "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
+      `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} までご連絡ください。`,
+      "※ 暗証番号はご利用日のみ有効です。解錠後、30分ほどで自動的に施錠されます。", "",
+      "■ 施設利用案内",
+      `${o}/legal/guide/`,
+      "館内設備の使い方（サウナ・水風呂・BBQなど）を掲載しています。ご来館の前にご一読ください。",
+      "※ ご宿泊のお客様向けの内容も含まれます。日帰りプランのご利用時間は上記のとおりで、寝具はご利用いただけません。", "",
+      "■ 住所・駐車場",
+      "千葉県木更津市文京2丁目6番6号",
+      "お車は建物裏のスペースにお停めください。路上駐車はご遠慮ください。", "",
+    ];
+    if (b.roster_done_at) lines.push("■ ご利用者情報", "ご入力ありがとうございました。内容の変更は、下記のフォームから行えます。", this.rosterUrl(b), "");
+    else lines.push("■ ご利用者情報のご入力がお済みでない場合", BookingStore.ROSTER_NOTICE, this.rosterUrl(b), "");
+    lines.push(
+      "■ ご退出",
+      `${c.END_HOUR}:00までにご退出ください。お帰りの際は、戸締まりと消灯のご確認をお願いします。`, "",
+      `ご不明な点は、このメールへの返信、または ${c.CONTACT_EMAIL} までご連絡ください。`, "",
+      ...this.signature(),
+    );
+    return { to: b.email, subject: `【KOMA HOUSE】${dayWord ? `${dayWord}の` : ""}ご利用のご案内（${md}）`, text: lines.join("\n") };
+  }
+
+  remindAt(ymd) { return toUtcMs(addDays(ymd, -1)) - JST + this.cfg.REMIND_HOUR * 3600000; }
+
+  // 指定の時刻にメール処理を起こす（すでにもっと早い予定があればそのまま）
+  async kick(atMs = Date.now() + 1000) {
+    const cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > atMs) await this.ctx.storage.setAlarm(atMs);
+  }
+
+  async alarm() {
+    try { await this.processMail(); } catch (err) { console.error("mail alarm failed", err && err.stack ? err.stack : err); await this.ctx.storage.setAlarm(Date.now() + this.cfg.MAIL_RETRY_MIN * 60000); }
+  }
+
+  // 未送信の予約完了メール・前日メールを送る。失敗した分は MAIL_RETRY_MIN 分後にやり直す（8回まで）。
+  async processMail() {
+    const MAX_ATTEMPTS = 8;
+    const now = Date.now(), today = todayJst(now);
+    const pending = "status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND mail_attempts < ?";
+    let failed = false;
+    if (this.mailReady()) {
+      const rows = this.sql.exec(`SELECT * FROM bookings WHERE ${pending} AND (confirm_mail_at IS NULL OR remind_mail_at IS NULL) ORDER BY date LIMIT 20`, today, MAX_ATTEMPTS).toArray();
+      for (const row of rows) {
+        try {
+          if (!row.confirm_mail_at) {
+            await this.sendMail(this.confirmMail(row));
+            this.sql.exec("UPDATE bookings SET confirm_mail_at=?, mail_attempts=0, mail_error=NULL WHERE id=?", Date.now(), row.id);
+          }
+          if (!row.remind_mail_at && now >= this.remindAt(row.date)) {
+            await this.sendMail(this.remindMail(this.get(row.id)));
+            this.sql.exec("UPDATE bookings SET remind_mail_at=?, mail_attempts=0, mail_error=NULL WHERE id=?", Date.now(), row.id);
+          }
+        } catch (err) {
+          failed = true;
+          const attempts = (row.mail_attempts || 0) + 1;
+          console.error("mail failed", row.id, attempts, err);
+          this.sql.exec("UPDATE bookings SET mail_attempts=?, mail_error=? WHERE id=?", attempts, String(err && err.message ? err.message : err).slice(0, 300), row.id);
+          if (attempts >= MAX_ATTEMPTS) await this.notify(`【要対応】日帰り予約 ${row.id}（${row.date}・${row.name} 様）への自動メールを送れませんでした。管理ページから再送してください。`);
+        }
+      }
+    }
+    // 次に起きる時刻: 失敗があればやり直しの時刻、なければ次の前日メールの時刻
+    let next = failed ? Date.now() + this.cfg.MAIL_RETRY_MIN * 60000 : null;
+    if (this.mailReady()) {
+      for (const r of this.sql.exec(`SELECT date FROM bookings WHERE ${pending} AND remind_mail_at IS NULL`, today, MAX_ATTEMPTS).toArray()) {
+        const t = Math.max(this.remindAt(r.date), Date.now() + 60000);
+        if (next === null || t < next) next = t;
+      }
+    }
+    if (next !== null) await this.ctx.storage.setAlarm(next);
+  }
+
+  // 送信待ちが残っているのに予定がないとき（設定を入れた直後など）に、処理を起こす
+  async ensureMailScheduled() {
+    if (!this.mailReady()) return;
+    if ((await this.ctx.storage.getAlarm()) !== null) return;
+    const n = this.sql.exec("SELECT COUNT(*) AS n FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND mail_attempts < 8 AND (confirm_mail_at IS NULL OR remind_mail_at IS NULL)", todayJst()).one().n;
+    if (n > 0) await this.kick();
+  }
+
   // ------------------------------------------------------------ 空き状況
   async computeDays({ forceAirhost = false } = {}) {
     const c = this.cfg;
@@ -350,12 +559,14 @@ export class BookingStore extends DurableObject {
       startHour: c.START_HOUR, endHour: c.END_HOUR, priceWeekday: c.PRICE_WEEKDAY, priceHoliday: c.PRICE_HOLIDAY,
       earlyPerHour: c.EARLY_PER_HOUR, earlyMaxHours: c.EARLY_MAX_HOURS, windowDays: c.WINDOW_DAYS,
       minLeadDays: c.MIN_LEAD_DAYS, refundDays: c.REFUND_DAYS, maxGuests: c.MAX_GUESTS, mode: c.FINCODE_ENV,
+      petFee: c.PET_FEE, petFeeLarge: c.PET_FEE_LARGE, petMax: c.PET_MAX, petLargeMax: c.PET_LARGE_MAX,
     };
   }
 
   async handleAvailability() {
     if (!this.ready()) return json({ ok: true, ready: false, config: this.publicConfig(), days: [] });
     await this.sweep();
+    await this.ensureMailScheduled();
     try {
       const { today, days } = await this.computeDays();
       return json({ ok: true, ready: true, today, days, config: this.publicConfig() });
@@ -379,6 +590,9 @@ export class BookingStore extends DurableObject {
     const email = String(body.email || "").trim();
     const phone = String(body.phone || "").replace(/[^\d+]/g, "");
     const note = String(body.note || "").trim().slice(0, 500);
+    const address = String(body.address || "").replace(/\s+/g, " ").trim();
+    const petsSmall = Number(body.petsSmall || 0);
+    const petsLarge = Number(body.petsLarge || 0);
     const errors = {};
     if (!isYmd(date)) errors.date = "ご利用日を選択してください。";
     if (!Number.isInteger(early) || early < 0 || early > c.EARLY_MAX_HOURS) errors.earlyHours = "アーリーチェックインの時間を確認してください。";
@@ -386,6 +600,12 @@ export class BookingStore extends DurableObject {
     if (name.length < 1 || name.length > 60) errors.name = "お名前を入力してください。";
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) errors.email = "メールアドレスを確認してください。";
     if (!/^\+?\d{10,15}$/.test(phone)) errors.phone = "電話番号を確認してください。";
+    if (address.length < 5 || address.length > 200) errors.address = "ご住所を入力してください。";
+    if (!Number.isInteger(petsSmall) || !Number.isInteger(petsLarge) || petsSmall < 0 || petsLarge < 0 || petsSmall + petsLarge > c.PET_MAX || petsLarge > c.PET_LARGE_MAX) {
+      errors.pets = `ペット（犬）は合計${c.PET_MAX}頭まで、うち体重10kg以上は${c.PET_LARGE_MAX}頭までです。`;
+    } else if (petsSmall + petsLarge > 0 && body.agreePet !== true) {
+      errors.pets = "ペット同伴規約への同意が必要です。";
+    }
     if (body.agree !== true) errors.agree = "利用規約・キャンセル規定への同意が必要です。";
     if (Object.keys(errors).length) return json({ ok: false, error: "validation", errors, message: "入力内容を確認してください。" }, 400);
 
@@ -416,16 +636,16 @@ export class BookingStore extends DurableObject {
     const now = Date.now();
     const id = `DU${date.replace(/-/g, "")}${randomString(10)}`;
     const token = randomString(32, "0123456789abcdef");
-    const amount = priceFor(date, early, c);
+    const amount = priceFor(date, early, c, petsSmall, petsLarge);
     const expiresAt = now + c.HOLD_MINUTES * 60000;
 
     // 前後の日も含めて空いているときだけ登録（一意制約と合わせて二重予約を防ぐ）
     try {
       this.sql.exec(
-        `INSERT INTO bookings (id,date,status,early_hours,guests,name,email,phone,note,amount,token,ip_hash,created_at,expires_at)
-         SELECT ?,?,'pending',?,?,?,?,?,?,?,?,?,?,?
+        `INSERT INTO bookings (id,date,status,early_hours,guests,name,email,phone,note,amount,token,ip_hash,created_at,expires_at,address,pets_small,pets_large)
+         SELECT ?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?
          WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE date IN (?,?,?) AND status IN ${ACTIVE})`,
-        id, date, early, guests, name, email, phone, note, amount, token, ipHash, now, expiresAt + 5 * 60000,
+        id, date, early, guests, name, email, phone, note, amount, token, ipHash, now, expiresAt + 5 * 60000, address, petsSmall, petsLarge,
         addDays(date, -1), date, addDays(date, 1),
       );
     } catch (_) { /* 一意制約に当たった場合は下で未登録として扱う */ }
@@ -447,7 +667,7 @@ export class BookingStore extends DurableObject {
         amount: String(amount),
         order_id: id,
         client_field_1: `日帰り ${date} ${startHour}:00-${c.END_HOUR}:00`,
-        client_field_2: `${name} / ${guests}名`,
+        client_field_2: `${name} / ${guests}名${petsSmall + petsLarge ? ` / 犬${petsSmall + petsLarge}頭` : ""}`.slice(0, 100),
         client_field_3: phone,
       },
     };
@@ -501,10 +721,61 @@ export class BookingStore extends DurableObject {
       booking: {
         id: b.id, status: st, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR,
         earlyHours: b.early_hours, guests: b.guests, name: b.name, email: b.email, amount: b.amount,
+        pets: this.petsLabel(b).replace("ペットなし", "なし"), rosterDone: Boolean(b.roster_done_at),
         resumeUrl: st === "pending" && b.expires_at > Date.now() ? b.link_url : null,
       },
       config: this.publicConfig(),
     });
+  }
+
+  // ------------------------------------------------------------ 利用者名簿
+  rosterOf(id) {
+    return this.sql.exec("SELECT idx,name,address,phone,updated_at FROM guests WHERE booking_id=? ORDER BY idx", id).toArray();
+  }
+
+  // 予約者が、予約完了メールのURL（予約番号＋鍵）から利用者全員の情報を入力・修正する
+  async handleRoster(url, request) {
+    const b = this.findByToken(url);
+    if (!b) return json({ ok: false, error: "not_found", message: "ご予約が見つかりません。メールに記載のURLをご確認ください。" }, 404);
+    const st = await this.reconcile(b);
+    if (st !== "confirmed") return json({ ok: false, error: "not_confirmed", message: "このご予約は確定していないか、キャンセルされています。" }, 409);
+    const c = this.cfg;
+    const editable = b.date >= todayJst();
+    if (request.method === "GET") {
+      return json({
+        ok: true, editable, notice: BookingStore.ROSTER_NOTICE,
+        booking: { id: b.id, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR, guests: b.guests, name: b.name, address: b.address || "", phone: b.phone || "" },
+        guests: this.rosterOf(b.id).map((g) => ({ name: g.name, address: g.address, phone: g.phone })),
+        done: Boolean(this.get(b.id).roster_done_at), maxGuests: c.MAX_GUESTS,
+      });
+    }
+    if (request.method !== "POST") return json({ ok: false, error: "not_found" }, 404);
+    if (!editable) return json({ ok: false, error: "closed", message: "ご利用日を過ぎたため、変更できません。" }, 403);
+    let body;
+    try { body = await request.json(); } catch (_) { return json({ ok: false, error: "bad_request", message: "入力内容を確認してください。" }, 400); }
+    const list = Array.isArray(body.guests) ? body.guests : [];
+    if (list.length < 1 || list.length > c.MAX_GUESTS) return json({ ok: false, error: "validation", message: `ご利用者は1〜${c.MAX_GUESTS}名で入力してください。` }, 400);
+    const rows = [], errors = {};
+    list.forEach((g, i) => {
+      const name = String((g && g.name) || "").replace(/\s+/g, " ").trim();
+      const address = String((g && g.address) || "").replace(/\s+/g, " ").trim();
+      const phone = String((g && g.phone) || "").replace(/[^\d+\-() ]/g, "").replace(/\s+/g, " ").trim().slice(0, 24); // 入力されたとおりの区切りで残す
+      const e = [];
+      if (name.length < 1 || name.length > 60) e.push("氏名");
+      if (address.length < 5 || address.length > 200) e.push("住所");
+      if (!/^\+?\d{10,15}$/.test(phone.replace(/[^\d+]/g, ""))) e.push("電話番号");
+      if (e.length) errors[i] = `${e.join("・")}をご確認ください。`;
+      rows.push({ name, address, phone });
+    });
+    if (Object.keys(errors).length) return json({ ok: false, error: "validation", errors, message: "入力内容をご確認ください。" }, 400);
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM guests WHERE booking_id=?", b.id);
+      rows.forEach((g, i) => this.sql.exec("INSERT INTO guests (booking_id,idx,name,address,phone,updated_at) VALUES (?,?,?,?,?,?)", b.id, i + 1, g.name, g.address, g.phone, now));
+      this.sql.exec("UPDATE bookings SET roster_done_at=? WHERE id=?", rows.length >= b.guests ? now : null, b.id);
+    });
+    const done = rows.length >= b.guests;
+    return json({ ok: true, done, count: rows.length, required: b.guests });
   }
 
   // ------------------------------------------------------------ AirHost 取り込み用 iCal
@@ -575,10 +846,27 @@ export class BookingStore extends DurableObject {
     if (!this.env.ADMIN_TOKEN || !safeEqual(auth, `Bearer ${this.env.ADMIN_TOKEN}`)) return json({ ok: false, error: "unauthorized" }, 401);
     if (path === "/admin/bookings" && request.method === "GET") {
       await this.sweep(true);
-      const rows = this.sql.exec("SELECT id,date,status,early_hours,guests,name,email,phone,note,amount,pay_type,created_at,confirmed_at,canceled_at FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
+      await this.ensureMailScheduled();
+      const rows = this.sql.exec("SELECT id,date,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
       let airhost = null;
       try { airhost = this.env.AIRHOST_ICAL_URL ? (await this.airhostEvents({ maxAgeMs: 60000 })).filter((e) => e.end >= todayJst()).length : null; } catch (_) { airhost = "error"; }
-      return json({ ok: true, bookings: rows, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL) }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN } });
+      return json({ ok: true, bookings: rows, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN } });
+    }
+    if (path === "/admin/roster" && request.method === "GET") {
+      const b = this.get(new URL(request.url).searchParams.get("id") || "");
+      if (!b) return json({ ok: false, error: "not_found" }, 404);
+      return json({ ok: true, id: b.id, required: b.guests, guests: this.rosterOf(b.id) });
+    }
+    if (path === "/admin/roster.csv" && request.method === "GET") {
+      // 表計算ソフトで開いたときに数式として動かないよう、記号で始まる値には ' を付ける
+      const cell = (v) => { let t = String(v == null ? "" : v); if (/^[=+\-@\t\r]/.test(t)) t = `'${t}`; return `"${t.replace(/"/g, '""')}"`; };
+      // 数字だけの電話番号は、表計算ソフトで先頭の0が消えないよう区切りを入れる（11桁は 3-4-4）
+      const tel = (v) => { const t = String(v || ""); if (/^0\d{10}$/.test(t)) return `${t.slice(0, 3)}-${t.slice(3, 7)}-${t.slice(7)}`; return /^0\d+$/.test(t) ? `'${t}` : t; };
+      const when = (ms) => (ms ? new Date(ms + JST).toISOString().slice(0, 16).replace("T", " ") : "");
+      const out = [["利用日", "予約番号", "予約の状態", "予約者", "番号", "氏名", "住所", "電話番号", "入力日時"].map(cell).join(",")];
+      const rows = this.sql.exec("SELECT b.date,b.id,b.status,b.name AS booker,g.idx,g.name,g.address,g.phone,g.updated_at FROM guests g JOIN bookings b ON b.id=g.booking_id ORDER BY b.date DESC, b.id, g.idx").toArray();
+      for (const r of rows) out.push([r.date, r.id, r.status === "confirmed" ? "確定" : r.status === "canceled" ? "キャンセル" : r.status, r.booker, r.idx, r.name, r.address, tel(r.phone), when(r.updated_at)].map(cell).join(","));
+      return new Response("\ufeff" + out.join("\r\n") + "\r\n", { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="koma-dayuse-roster-${todayJst()}.csv"`, "cache-control": "no-store" } });
     }
     if (request.method === "POST") {
       let body = {};
@@ -587,6 +875,16 @@ export class BookingStore extends DurableObject {
         const b = this.get(String(body.id || ""));
         if (!b) return json({ ok: false, error: "not_found" }, 404);
         this.sql.exec("UPDATE bookings SET status='canceled', canceled_at=? WHERE id=?", Date.now(), b.id);
+        return json({ ok: true });
+      }
+      if (path === "/admin/resend") {
+        const b = this.get(String(body.id || ""));
+        if (!b || b.status !== "confirmed" || !b.email) return json({ ok: false, error: "not_found", message: "確定済みの予約ではありません。" }, 404);
+        if (!this.mailReady()) return json({ ok: false, error: "mail_not_ready", message: "メール送信の設定がまだです。" }, 409);
+        const mail = body.kind === "remind" ? this.remindMail(b) : this.confirmMail(b);
+        try { await this.sendMail(mail); } catch (err) { return json({ ok: false, error: "mail_failed", message: `送信できませんでした: ${String(err && err.message ? err.message : err).slice(0, 200)}` }, 502); }
+        this.sql.exec(`UPDATE bookings SET ${body.kind === "remind" ? "remind_mail_at" : "confirm_mail_at"}=?, mail_attempts=0, mail_error=NULL WHERE id=?`, Date.now(), b.id);
+        await this.ensureMailScheduled();
         return json({ ok: true });
       }
       if (path === "/admin/block") {

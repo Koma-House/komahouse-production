@@ -1,0 +1,57 @@
+---
+import Layout from "../../layouts/Layout.astro";
+import "../../styles/dayuse.sass";
+---
+
+<Layout hideCta title="ご利用者情報の入力" description="KOMA HOUSE 日帰りプランのご利用者情報の入力ページです。">
+	<article id="pageContainer" class="dayuse" data-pageId="dayuse">
+        <section class="pageHeading">
+            <h1>Guest List</h1>
+            <p>ご利用者情報の入力</p>
+        </section>
+        <div class="dayuse_wrapper --single">
+            <div class="dayuse_sections">
+                <section class="dayuse_section js--none" id="du-roster">
+                    <h2>ご利用者全員の情報をご入力ください</h2>
+                    <div class="dayuse_block">
+                        <p>当施設は旅館業に基づき営業しているため日帰り利用の場合でも利用者全員の情報入力をお願いしており、チェックインまでに完了するようお願いします。</p>
+                        <table>
+                            <tr><th>予約番号</th><td id="du-r-id"></td></tr>
+                            <tr><th>ご利用日</th><td id="du-r-date"></td></tr>
+                            <tr><th>ご利用時間</th><td id="du-r-time"></td></tr>
+                            <tr><th>ご利用人数</th><td id="du-r-guests"></td></tr>
+                        </table>
+                        <p class="duNotice js--none" id="du-r-message" role="status"></p>
+                        <form class="duForm duRoster" id="du-r-form" novalidate>
+                            <div id="du-r-rows"></div>
+                            <button type="button" class="duRoster_add" id="du-r-add">＋ ご利用者を追加する</button>
+                            <p class="duForm_error" data-error="form"></p>
+                            <button type="submit" class="mainButton --bg_black --border_black duForm_submit" id="du-r-submit">この内容で登録する</button>
+                            <p class="duForm_note">
+                                ご入力いただいた情報は、当施設の利用者名簿として保管し、ご利用に関するご連絡以外の目的では使用しません。<br />
+                                登録後も、ご利用日までは同じページから修正できます。
+                            </p>
+                        </form>
+                    </div>
+                </section>
+                <section class="dayuse_section js--none" id="du-roster-fallback">
+                    <h2>入力ページを表示できませんでした</h2>
+                    <div class="dayuse_block">
+                        <p id="du-r-fallback-text">
+                            ご予約完了のメールに記載のURLから、もう一度お開きください。
+                        </p>
+                        <p>
+                            ご不明な点は <a href="mailto:info@koma-house.com">info@koma-house.com</a> までご連絡ください。
+                        </p>
+                        <p><a class="mainButton --bg_black --border_black" href="/dayuse/">日帰り予約のページへ</a></p>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </article>
+</Layout>
+
+<script>
+import { dayuseGuests_init } from "../../scripts/page.dayuse";
+dayuseGuests_init();
+</script>
