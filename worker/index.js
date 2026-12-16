@@ -23,7 +23,7 @@ import { DurableObject } from "cloudflare:workers";
 
 // ---------------------------------------------------------------- 設定
 const DEFAULTS = {
-  PRICE_WEEKDAY: 50000,
+  PRICE_WEEKDAY: 55000,
   PRICE_HOLIDAY: 70000, // 土・日・祝
   EARLY_PER_HOUR: 5000,
   EARLY_MAX_HOURS: 2, // 8:00 まで
