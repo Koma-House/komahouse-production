@@ -260,3 +260,63 @@
             margin-top: 1.2em
             font-size: 0.85em
             opacity: 0.75
+        .duForm_inline
+            display: flex
+            justify-content: flex-start
+            align-items: center
+            flex-wrap: wrap
+            gap: 0.6em 1.6em
+            select
+                width: auto
+                min-width: 5.5em
+                margin-left: 0.5em
+        .duForm_hint
+            display: block
+            margin-top: 0.6em
+            font-size: 0.85em
+            opacity: 0.75
+        .duForm_agree.--inline
+            margin-top: 0.8em
+        .duForm_notice
+            margin-top: 1.6em
+            padding: 1em 1.4em
+            border: v.$border
+            border-radius: 4rem
+            background-color: rgba(v.$white, 0.5)
+            font-size: 0.95em
+    .duNotice
+        p + p
+            margin-top: 0.6em
+        .duForm_submit
+            display: inline-block
+            width: auto
+            max-width: none
+            margin: 0.4em 0 0
+            padding: 0.8em 2em 0.95em
+    .duRoster
+        border-top: none
+        .duRoster_person
+            margin-top: 2em
+            border-top: v.$border
+            legend
+                float: left
+                width: 100%
+                padding: 1.2em 0 0.2em
+                font-size: 1.1em
+            dl
+                clear: both
+            input[readonly]
+                opacity: 0.6
+        .duForm_row.--same
+            padding: 0.4em 0 0.8em
+            .duForm_agree
+                margin-top: 0
+        .duRoster_add
+            margin-top: 1.6em
+            padding: 0.5em 1.4em 0.6em
+            border: v.$border
+            border-radius: 99rem
+            background-color: transparent
+            font: inherit
+            color: v.$black
+            cursor: pointer
