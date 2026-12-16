@@ -19,6 +19,9 @@
 //   /dayuse/api/lock.ics?k=<鍵> を RemoteLOCK に登録すると、確定した予約ごとに
 //   その時間だけ使える暗証番号が発行され、予約者にメールで届く。
 //   登録するURL（鍵つき）は管理ページ /dayuse/admin/ に表示される。
+//
+// 宿泊予約ページ（/stay/）の空き状況もここで返す（/dayuse/api/stay）。
+//   宿泊の予約・決済は AirHost で行うため、返すのは「日付ごとの空き」だけ。
 import { DurableObject } from "cloudflare:workers";
 
 // ---------------------------------------------------------------- 設定
@@ -42,6 +45,8 @@ const DEFAULTS = {
   MAIL_RETRY_MIN: 10, // 自動メールの送信に失敗したとき、やり直すまでの分数
   LOCK_LEAD_MIN: 30, // 暗証番号は利用開始の30分前から有効（10:00開始なら 9:30）
   LOCK_TRAIL_MIN: 30, // 暗証番号は利用終了の30分後まで有効（22:00終了なら 22:30）
+  STAY_WINDOW_DAYS: 180, // 宿泊の空き状況を「予約できる」と表示する範囲（AirHost の販売期間に合わせる）
+  STAY_MIN_LEAD_DAYS: 1, // 宿泊は翌日以降の日付から表示（当日は受付終了として表示）
 };
 
 // 国民の祝日（振替休日を含む）。毎年末に翌々年分を追加する。
@@ -246,6 +251,7 @@ export class BookingStore extends DurableObject {
     const path = url.pathname.replace(/^\/dayuse\/api/, "").replace(/\/$/, "") || "/";
     try {
       if (path === "/availability" && request.method === "GET") return await this.handleAvailability();
+      if (path === "/stay" && request.method === "GET") return await this.handleStay();
       if (path === "/book" && request.method === "POST") return await this.handleBook(request);
       if (path === "/return") return await this.handleReturn(url);
       if (path === "/cancel") return await this.handleCancel(url);
@@ -580,6 +586,37 @@ export class BookingStore extends DurableObject {
     } catch (err) {
       console.error("availability failed", err);
       return json({ ok: true, ready: false, reason: "calendar_unavailable", config: this.publicConfig(), days: [] });
+    }
+  }
+
+  // ------------------------------------------------------------ 宿泊の空き状況（/stay/ ページ用）
+  // 宿泊の予約・決済は AirHost で行う。ここでは AirHost の iCal と日帰り予約から、
+  // 「その日に泊まれるか（その日の夜が空いているか）」だけを返す。個人情報は含まない。
+  async handleStay() {
+    const c = this.cfg;
+    if (!this.env.AIRHOST_ICAL_URL) return json({ ok: true, ready: false, nights: [] });
+    try {
+      const today = todayJst();
+      const events = await this.airhostEvents({ maxAgeMs: 5 * 60000 });
+      // 受付範囲の最終日が入っている月の末日まで見せる（その先は「受付前」）
+      const edge = addDays(today, c.STAY_WINDOW_DAYS);
+      const last = new Date(Date.UTC(+edge.slice(0, 4), +edge.slice(5, 7), 0)).toISOString().slice(0, 10);
+      const span = Math.round((toUtcMs(last) - toUtcMs(today)) / 86400000);
+      const own = new Set(this.sql.exec(`SELECT date FROM bookings WHERE status IN ${ACTIVE} AND date BETWEEN ? AND ?`, today, addDays(last, 2)).toArray().map((r) => r.date));
+      const nights = [];
+      for (let i = 0; i <= span; i++) {
+        const date = addDays(today, i);
+        let status = "open";
+        if (i < c.STAY_MIN_LEAD_DAYS) status = "closed";
+        else if (i > c.STAY_WINDOW_DAYS) status = "upcoming";
+        // 宿泊 [start, end) が入っている夜、または日帰り（当日・翌日）と重なる夜は満室
+        else if (events.some((ev) => ev.start <= date && date < ev.end) || own.has(date) || own.has(addDays(date, 1))) status = "full";
+        nights.push({ date, dow: dowOf(date), holiday: HOLIDAYS.has(date), status });
+      }
+      return json({ ok: true, ready: true, today, windowDays: c.STAY_WINDOW_DAYS, nights });
+    } catch (err) {
+      console.error("stay availability failed", err);
+      return json({ ok: true, ready: false, reason: "calendar_unavailable", nights: [] });
     }
   }
 

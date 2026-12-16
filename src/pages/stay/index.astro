@@ -1,0 +1,298 @@
+---
+import { Image } from "astro:assets";
+import Layout from "../../layouts/Layout.astro";
+import "../../styles/dayuse.sass";
+import "../../styles/stay.sass";
+import { toStayEngine } from "../../const/menu";
+import heroImg from "../../assets/top/gallery/kmhk_104.jpg";
+import imgWeekday from "../../assets/top/gallery/kmhk_114.jpg";
+import imgPet from "../../assets/top/gallery/kmhk_008.jpg";
+import imgSmall from "../../assets/top/gallery/kmhk_031.jpg";
+import imgLast from "../../assets/top/gallery/kmhk_074.jpg";
+import imgRoom from "../../assets/top/gallery/kmhk_025.jpg";
+
+const sections = [
+    { id: "dates", index: "1", title: "日程を選ぶ" },
+    { id: "plans", index: "2", title: "宿泊プラン" },
+    { id: "info", index: "3", title: "ご宿泊について" },
+    { id: "policy", index: "4", title: "キャンセル規定" },
+];
+
+// プランの内容は予約システム（AirHost）に登録しているものと同じ。料金は日程で変わるため「目安」として表示する。
+// rule は、選んだ日程で対象外になるプランを画面上で示すための目印（src/scripts/page.stay.ts）。
+const plans = [
+    {
+        id: "weekday",
+        rule: "weekday",
+        tag: "2027年3月31日まで／日曜〜木曜のご宿泊",
+        title: "Weekday プラン",
+        sub: "ペット同伴可",
+        img: imgWeekday,
+        body: [
+            "平日、古民家はいっそう静かになります。庭のバレルサウナで温まり、チラー付きの水風呂へ。外気浴のあいだに聞こえるのは、風の音と、葉が揺れる音だけ。",
+            "夜は灯りを落として、キッチンで囲む食卓を。朝は縁側から庭を眺めて、急がずに一日を始める。仲間と、大切な人と、愛犬と。いつもの平日を、少しだけ特別に。",
+        ],
+        price: "1泊 85,000円",
+        notes: [
+            "対象日：2027年3月31日までの日曜〜木曜のご宿泊（祝前日を除く）",
+            "ペット同伴をご希望の方は、ペット同伴規約をご確認ください。",
+        ],
+    },
+    {
+        id: "room",
+        rule: "",
+        tag: "基本のプラン",
+        title: "素泊まりプラン",
+        sub: "",
+        img: imgRoom,
+        body: [
+            "お食事の提供はありません。BBQセット、調理器具、調理家電をお使いいただき、みんなで料理をお楽しみいただくプランです。",
+        ],
+        price: "1泊 日曜〜木曜 100,000円／金曜・土曜 120,000円",
+        notes: [],
+    },
+    {
+        id: "pet",
+        rule: "",
+        tag: "愛犬と一緒に",
+        title: "ペット同伴プラン",
+        sub: "",
+        img: imgPet,
+        body: [
+            "ペット同伴のプランです。室内だけでなく、庭でも自由に過ごせます。",
+        ],
+        price: "1泊 日曜〜木曜 102,000円／金曜・土曜 122,000円",
+        notes: [
+            "ペット同伴規約をご確認のうえ、予約完了後のメールに従って必要書類をご提出いただきます。",
+        ],
+    },
+    {
+        id: "small",
+        rule: "",
+        tag: "2〜4名さま",
+        title: "少人数プラン",
+        sub: "ペット同伴可",
+        img: imgSmall,
+        body: [
+            "少人数（2〜4名）で、一棟を貸し切ってご宿泊いただくプランです。",
+        ],
+        price: "1泊 日曜〜木曜 50,000円／金曜・土曜 55,000円",
+        notes: [
+            "申告された人数を超えてのご宿泊が分かった場合は、追加のご請求をさせていただきます。",
+        ],
+    },
+    {
+        id: "last",
+        rule: "last",
+        tag: "2〜4名さま／宿泊日の14日前から",
+        title: "少人数直前割引プラン",
+        sub: "ペット同伴可",
+        img: imgLast,
+        body: [
+            "宿泊日の14日前からご予約いただける、少人数（2〜4名）向けのプランです。",
+        ],
+        price: "1泊 42,000円（日曜〜木曜の例）",
+        notes: [
+            "申告された人数を超えてのご宿泊が分かった場合は、追加のご請求をさせていただきます。",
+        ],
+    },
+];
+---
+
+<Layout hideCta title="宿泊予約" description="古民家の一棟貸切宿 KOMA HOUSE（千葉県木更津市）の宿泊予約。空き状況のカレンダーから日程を選び、宿泊プランをご確認いただけます。1日1組・定員10名・サウナ付き・ペット同伴可。">
+	<article id="pageContainer" class="dayuse stay" data-pageId="dayuse" data-engine={toStayEngine}>
+        <section class="pageHeading">
+            <h1>Stay</h1>
+            <p>宿泊予約</p>
+        </section>
+        <div class="stay_hero">
+            <Image src={heroImg} alt="夕暮れのKOMA HOUSE。庭から見た外観" widths={[780, 1320, 2640]} sizes="(max-width: 768px) 100vw, 1320px" loading="eager" />
+        </div>
+        <div class="dayuse_wrapper">
+            <div class="dayuse_sections">
+
+                <section class="dayuse_section">
+                    <div class="dayuse_anchor" id="dates"></div>
+                    <h2>1. 日程を選ぶ / Dates</h2>
+                    <div class="dayuse_block">
+                        <p>
+                            時間を継いで、かわりながら育っていく宿。築50年の民家をリノベーションした、1日1組の一棟貸切です。<br class="--pc" />
+                            カレンダーから、チェックイン日とチェックアウト日をお選びください。
+                        </p>
+                        <p class="duNotice js--none" id="st-message" role="status"></p>
+                        <div id="st-loading" class="duLoading">空き状況を確認しています…</div>
+
+                        <div id="st-booking" class="js--none">
+                            <div class="duCal">
+                                <div class="duCal_nav">
+                                    <button type="button" class="duCal_navBtn" id="st-cal-prev" aria-label="前の月を表示">‹ 前の月</button>
+                                    <p class="duCal_month" id="st-cal-month" aria-live="polite"></p>
+                                    <button type="button" class="duCal_navBtn" id="st-cal-next" aria-label="次の月を表示">次の月 ›</button>
+                                </div>
+                                <div class="duCal_head" aria-hidden="true">
+                                    <span>月</span><span>火</span><span>水</span><span>木</span><span>金</span><span>土</span><span>日</span>
+                                </div>
+                                <div class="duCal_grid" id="st-calendar"></div>
+                                <p class="duCal_legend">○ ご宿泊いただけます　× 満室・受付終了　－ 受付前</p>
+                            </div>
+
+                            <div class="stSummary" id="st-summary" aria-live="polite">
+                                <p class="stSummary_hint" id="st-hint">チェックイン日をお選びください。</p>
+                                <dl class="stSummary_dates js--none" id="st-dates">
+                                    <div><dt>チェックイン</dt><dd><output id="st-in"></output> <small>14:00〜</small></dd></div>
+                                    <div><dt>チェックアウト</dt><dd><output id="st-out"></output> <small>〜11:00</small></dd></div>
+                                    <div><dt>ご宿泊</dt><dd><output id="st-nights"></output></dd></div>
+                                </dl>
+                                <div class="stSummary_actions js--none" id="st-actions">
+                                    <a class="mainButton --bg_black --border_black stGo" href={toStayEngine} target="_blank" rel="noopener noreferrer">この日程で予約へ進む</a>
+                                    <button type="button" class="stSummary_reset" id="st-reset">日程を選びなおす</button>
+                                </div>
+                                <p class="stSummary_note js--none" id="st-note">
+                                    プランの選択・人数の入力・お支払いは、予約システム（AirHost）の画面で行います。料金は、次の画面でご確認ください。
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="dayuse_section">
+                    <div class="dayuse_anchor" id="plans"></div>
+                    <h2>2. 宿泊プラン / Plans</h2>
+                    <div class="dayuse_block">
+                        <p>
+                            すべて一棟貸切のプランです。サウナ・水風呂、キッチン、BBQセットなどの館内設備は、どのプランでもご利用いただけます。<br />
+                            <small>※ 料金は日程により変わります。下記は目安（2027年1月の例・税込）で、実際の料金は予約画面に表示されます。</small>
+                        </p>
+                        <ul class="stPlans">
+                            {plans.map((plan) => (
+                                <li class="stPlan" data-plan={plan.id} data-rule={plan.rule}>
+                                    <div class="stPlan_img">
+                                        <Image src={plan.img} alt="" widths={[480, 800]} sizes="(max-width: 768px) 100vw, 400px" loading="lazy" />
+                                    </div>
+                                    <div class="stPlan_body">
+                                        <p class="stPlan_tag">{plan.tag}</p>
+                                        <h3>{plan.title}{plan.sub && <small>／{plan.sub}</small>}</h3>
+                                        {plan.body.map((text) => <p>{text}</p>)}
+                                        <p class="stPlan_price"><span>料金の目安</span>{plan.price}</p>
+                                        {plan.notes.length > 0 && (
+                                            <ul class="stPlan_notes">
+                                                {plan.notes.map((note) => <li>{note.includes("ペット同伴規約") ? <Fragment set:html={note.replace("ペット同伴規約", '<a href="/terms-policies/#pet">ペット同伴規約</a>')} /> : note}</li>)}
+                                            </ul>
+                                        )}
+                                        <p class="stPlan_off js--none" data-off></p>
+                                    </div>
+                                </li>
+                            ))}
+                        </ul>
+                        <div class="stCta">
+                            <p id="st-cta-text">日程を選ぶと、その日程の予約画面へ進めます。</p>
+                            <a class="mainButton --bg_black --border_black stGo" id="st-cta-button" href="#dates">日程を選ぶ</a>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="dayuse_section">
+                    <div class="dayuse_anchor" id="info"></div>
+                    <h2>3. ご宿泊について / Stay Information</h2>
+                    <div class="dayuse_block">
+                        <table>
+                            <tr>
+                                <th>チェックイン</th>
+                                <td>14:00〜</td>
+                            </tr>
+                            <tr>
+                                <th>チェックアウト</th>
+                                <td>〜11:00</td>
+                            </tr>
+                            <tr>
+                                <th>定員</th>
+                                <td>
+                                    大人10名まで（1日1組・一棟貸切）<br />
+                                    <small>※ 未就学児の添い寝は宿泊人数に含みません。</small>
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>ご利用いただけるもの</th>
+                                <td>
+                                    バレルサウナ・水風呂／キッチン・調理器具・食器／BBQセット／プロジェクター／レコードプレーヤー／洗濯機・乾燥機／Wi-Fi／駐車場<br />
+                                    タオル・シーツなどのリネン類、石鹸などの必需品をご用意しています。
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>お食事</th>
+                                <td>ご提供はありません。食材・お飲み物はお持ち込みください。</td>
+                            </tr>
+                            <tr>
+                                <th>ペット（犬）の同伴</th>
+                                <td>
+                                    ご同伴いただけます。<br />
+                                    <small>※ ご利用条件があります。事前に<a href="/terms-policies/#pet">ペット同伴規約</a>をご確認ください。</small>
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>お支払い</th>
+                                <td>ご予約時の事前決済<br /><small>※ 現金でのお支払いはできません。</small></td>
+                            </tr>
+                            <tr>
+                                <th>規約</th>
+                                <td>
+                                    <a href="/terms-policies/#team">利用規約</a>／<a href="/terms-policies/#accommodation">宿泊約款</a>／<a href="/terms-policies/#legal">特定商取引法に基づく表記</a>
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>日帰りのご利用</th>
+                                <td>10:00〜22:00の日帰りプランは、<a href="/dayuse/">日帰り予約</a>のページをご覧ください。</td>
+                            </tr>
+                        </table>
+                    </div>
+                </section>
+
+                <section class="dayuse_section">
+                    <div class="dayuse_anchor" id="policy"></div>
+                    <h2>4. キャンセル規定 / Cancellation</h2>
+                    <div class="dayuse_block">
+                        <table>
+                            <tr>
+                                <th>Weekday プラン</th>
+                                <td>
+                                    宿泊日の5日前まで：無料<br />
+                                    宿泊日の4日前以降：宿泊料金の100%
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>そのほかのプラン</th>
+                                <td>
+                                    宿泊日の14日前まで：宿泊料金の20%<br />
+                                    宿泊日の13日前〜7日前：50%<br />
+                                    宿泊日の6日前〜前日：75%<br />
+                                    宿泊日の当日：100%
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>お問い合わせ</th>
+                                <td>
+                                    <a href="mailto:info@koma-house.com">info@koma-house.com</a><br />
+                                    <small>※ 日程ごとの正確なキャンセル料は、予約画面の各プランに表示されます。</small><br />
+                                    <small>※ 台風などの災害時は、個別にご相談ください。</small>
+                                </td>
+                            </tr>
+                        </table>
+                    </div>
+                </section>
+            </div>
+
+            <nav class="dayuse_nav" aria-label="Stay Navigation">
+                <ul>
+                    {sections.map((item) => (
+                        <li><a href={`#${item.id}`}>{item.index}. {item.title}</a></li>
+                    ))}
+                </ul>
+            </nav>
+        </div>
+    </article>
+</Layout>
+
+<script>
+import { stay_init } from "../../scripts/page.stay";
+stay_init();
+</script>

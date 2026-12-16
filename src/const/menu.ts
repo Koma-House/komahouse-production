@@ -92,3 +92,6 @@ export const menuData_Follow = [toYoutube, toInstagram, toNote];
 
 export const toReserve = "https://komahouse.airhost.co/ja";
 export const toDayuse = "/dayuse/";
+// 宿泊予約ページ（/stay/）と、そこから進む予約システム（AirHost）の施設ページ
+export const toStay = "/stay/";
+export const toStayEngine = "https://komahouse.airhost.co/ja/houses/845051";

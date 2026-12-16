@@ -1,0 +1,188 @@
+@use './var.sass' as v
+@use './mixin' as f
+
+// 宿泊予約ページ（/stay/）。土台は日帰り予約ページ（dayuse.sass）と共通で、ここは宿泊ページだけの部品
+#pageContainer.dayuse.stay
+    .pageHeading
+        margin-bottom: calc(v.$sectionMt * 0.25)
+    .stay_hero
+        margin-bottom: calc(v.$sectionMt * 0.4)
+        border-radius: 4rem
+        overflow: hidden
+        +f.sp
+            margin-bottom: calc(v.$sectionMt * 0.3)
+        img
+            display: block
+            width: 100%
+            height: auto
+            aspect-ratio: 1320 / 560
+            object-fit: cover
+            object-position: center 60%
+            +f.sp
+                aspect-ratio: 390 / 240
+
+    // カレンダー（宿泊は料金の行がないので、マスを少し詰める）
+    .duCal_cell
+        padding: 0.8em 0 0.9em
+        .duCal_mark.--text
+            font-size: 0.85em
+            line-height: calc(1.5 / 0.85 * 1.3)
+            letter-spacing: 0.06em
+    .duCal_cell.--inrange
+        background-color: rgba(v.$black, 0.12)
+        border-color: rgba(v.$black, 0.12)
+    // 満室の日でも、チェックアウト日としては選べる
+    .duCal_cell.--outonly
+        cursor: pointer
+        background-color: rgba(v.$white, 0.5)
+        > *
+            opacity: 0.6
+        @media (hover: hover) and (pointer: fine)
+            &:hover
+                background-color: v.$white
+
+    // 選んだ日程
+    .stSummary
+        margin-top: 1.7em
+        padding: 1.4em 1.8em 1.6em
+        border: v.$border
+        border-radius: 4rem
+        background-color: rgba(v.$white, 0.5)
+        +f.sp
+            padding: 1.2em 1.2em 1.4em
+    .stSummary_dates
+        display: flex
+        flex-wrap: wrap
+        gap: 0.8em 3em
+        +f.sp
+            display: block
+        > div
+            +f.sp
+                display: flex
+                align-items: baseline
+                gap: 1em
+                & + div
+                    margin-top: 0.3em
+        dt
+            font-size: 0.85em
+            opacity: 0.75
+            +f.sp
+                flex: none
+                width: 7em
+        dd
+            font-size: 1.15em
+            small
+                font-size: 0.75em
+    .stSummary_actions
+        display: flex
+        align-items: center
+        flex-wrap: wrap
+        gap: 0.8em 1.8em
+        margin-top: 1.4em
+    .stSummary_reset
+        font: inherit
+        font-size: 0.9em
+        color: inherit
+        text-decoration: underline
+        cursor: pointer
+        opacity: 0.75
+    .stSummary_note
+        margin-top: 1em
+        font-size: 0.85em
+        opacity: 0.75
+    .stGo
+        display: inline-block
+        padding: 0.9em 2.6em 1.05em
+        margin-top: 0
+        text-align: center
+        +f.sp
+            width: 100%
+
+    // プラン
+    .stPlans
+        margin-top: 1.7em
+        border-bottom: v.$border
+    .stPlan
+        display: flex
+        align-items: flex-start
+        gap: 48rem
+        padding: 2.2em 0
+        border-top: v.$border
+        +f.tra(opacity, 0.3s, 0s, ease)
+        +f.sp
+            display: block
+            padding: 1.8em 0
+    .stPlan_img
+        flex: none
+        width: 348rem
+        border-radius: 4rem
+        overflow: hidden
+        +f.sp
+            width: 100%
+            margin-bottom: 1.2em
+        img
+            display: block
+            width: 100%
+            height: auto
+            aspect-ratio: 3 / 2
+            object-fit: cover
+    .stPlan_body
+        flex: 1
+        h3
+            +f.font(21, 150, 0, M)
+            margin: 0.2em 0 0.7em
+            +f.sp
+                font-size: 17rem
+            small
+                font-size: 0.7em
+                margin-left: 0.2em
+        p + p
+            margin-top: 0.6em
+    .stPlan_tag
+        font-size: 0.8em
+        letter-spacing: 0.06em
+        opacity: 0.7
+    .stPlan_price
+        margin-top: 1.2em !important
+        padding-top: 1em
+        border-top: 1px rgba(v.$black, 0.15) solid
+        font-size: 1.05em
+        span
+            display: block
+            font-size: 0.75em
+            opacity: 0.7
+    .stPlan_notes
+        margin-top: 0.8em
+        font-size: 0.85em
+        opacity: 0.75
+        li
+            padding-left: 1em
+            text-indent: -1em
+            &::before
+                content: "※"
+    .stPlan_off
+        margin-top: 1em !important
+        padding: 0.6em 1em
+        border-radius: 4rem
+        background-color: rgba(v.$black, 0.08)
+        font-size: 0.9em
+    .stPlan.--off
+        .stPlan_img,
+        .stPlan_tag,
+        h3,
+        .stPlan_body > p:not(.stPlan_off),
+        .stPlan_notes
+            opacity: 0.4
+
+    // プラン一覧の下の予約ボタン
+    .stCta
+        display: flex
+        align-items: center
+        justify-content: space-between
+        flex-wrap: wrap
+        gap: 1em 2em
+        margin-top: 2.2em
+        +f.sp
+            display: block
+            p
+                margin-bottom: 1em
