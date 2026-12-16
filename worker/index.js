@@ -160,6 +160,8 @@ const safeEqual = (a, b) => {
   for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return r === 0;
 };
+// 金額の3桁区切り（実行環境の言語設定に頼らない）
+const yen = (n) => String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 // iCal の1行は75オクテットまで。長い行は「改行＋空白」で折り返す（日本語の途中で切らない）。
 const foldLine = (line) => {
   const enc = new TextEncoder();
@@ -323,7 +325,7 @@ export class BookingStore extends DurableObject {
         }
       }
       const fresh = this.get(b.id);
-      await this.notify(`【日帰り予約が確定しました】${fresh.date}（${fresh.early_hours ? `${this.cfg.START_HOUR - fresh.early_hours}:00` : `${this.cfg.START_HOUR}:00`}〜${this.cfg.END_HOUR}:00）\n${fresh.name} 様／${fresh.guests}名／${this.petsLabel(fresh)}／${fresh.amount.toLocaleString("ja-JP")}円\nTEL ${fresh.phone}／${fresh.email}\n${fresh.address || ""}\n予約番号 ${fresh.id}${fresh.note ? `\n備考: ${fresh.note}` : ""}`);
+      await this.notify(`【日帰り予約が確定しました】${fresh.date}（${fresh.early_hours ? `${this.cfg.START_HOUR - fresh.early_hours}:00` : `${this.cfg.START_HOUR}:00`}〜${this.cfg.END_HOUR}:00）\n${fresh.name} 様／${fresh.guests}名／${this.petsLabel(fresh)}／${yen(fresh.amount)}円\nTEL ${fresh.phone}／${fresh.email}\n${fresh.address || ""}\n予約番号 ${fresh.id}${fresh.note ? `\n備考: ${fresh.note}` : ""}`);
       await this.kick(); // 予約完了メールを送る（アラームで実行。失敗したら自動で再送）
       return "confirmed";
     }
@@ -413,7 +415,7 @@ export class BookingStore extends DurableObject {
       "お支払いの完了を確認し、下記の内容でご予約が確定しました。", "",
       "■ ご予約内容",
       ...this.summaryLines(b),
-      `お支払い金額：${b.amount.toLocaleString("ja-JP")}円（税込・お支払い済み）`, "",
+      `お支払い金額：${yen(b.amount)}円（税込・お支払い済み）`, "",
       "■ ご利用者全員の情報入力のお願い",
       BookingStore.ROSTER_NOTICE,
       "下記のフォームから、ご利用者全員の氏名・住所・電話番号をご入力ください。",
