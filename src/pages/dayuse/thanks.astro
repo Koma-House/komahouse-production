@@ -15,8 +15,8 @@ import "../../styles/dayuse.sass";
                     <h2>日帰りプランのご予約が確定しました</h2>
                     <div class="dayuse_block">
                         <p>
-                            お支払いの完了を確認しました。<span id="du-t-email"></span> 宛に、決済完了のメールをお送りしています。<br />
-                            玄関の暗証番号は、スマートロック（RemoteLOCK）からのメールでお知らせします。暗証番号はご利用日のみ有効です。
+                            お支払いの完了を確認しました。<span id="du-t-email"></span> 宛に、ご予約内容のメールをお送りします。<br />
+                            入室方法と玄関の暗証番号は、ご利用日の前日にメールでご案内します。
                         </p>
                         <table>
                             <tr><th>予約番号</th><td id="du-t-id"></td></tr>
@@ -24,8 +24,15 @@ import "../../styles/dayuse.sass";
                             <tr><th>ご利用日</th><td id="du-t-date"></td></tr>
                             <tr><th>ご利用時間</th><td id="du-t-time"></td></tr>
                             <tr><th>ご利用人数</th><td id="du-t-guests"></td></tr>
+                            <tr><th>ペット</th><td id="du-t-pets"></td></tr>
                             <tr><th>お支払い金額</th><td id="du-t-amount"></td></tr>
                         </table>
+                        <div class="duNotice">
+                            <p><strong>ご利用者全員の情報入力のお願い</strong></p>
+                            <p>当施設は旅館業に基づき営業しているため日帰り利用の場合でも利用者全員の情報入力をお願いしており、チェックインまでに完了するようお願いします。</p>
+                            <p><a class="mainButton --bg_black --border_black duForm_submit" id="du-t-roster" href="/dayuse/guests/">ご利用者情報を入力する</a></p>
+                            <p><small>同じ入力フォームのURLを、メールでもお送りしています。あとから入力・修正することもできます。</small></p>
+                        </div>
                         <p>
                             ご予約内容の変更・キャンセルは、予約番号を添えて
                             <a href="mailto:info@koma-house.com">info@koma-house.com</a> までご連絡ください。<br />

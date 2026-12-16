@@ -48,6 +48,13 @@ const sections = [
                                 </td>
                             </tr>
                             <tr>
+                                <th>ペット（犬）の同伴</th>
+                                <td>
+                                    1頭につき 2,000円（体重10kg以上は 3,000円）<br />
+                                    <small>※ 合計5頭まで（うち体重10kg以上は2頭まで）。<a href="/terms-policies/#pet">ペット同伴規約</a>への同意が必要です。</small>
+                                </td>
+                            </tr>
+                            <tr>
                                 <th>ご利用いただけるもの</th>
                                 <td>
                                     キッチン・調理器具・食器／BBQセット／プロジェクター／レコードプレーヤー／Wi-Fi／駐車場<br />
@@ -94,34 +101,10 @@ const sections = [
                                         <dd><output id="du-date-label" class="duForm_value"></output></dd>
                                     </div>
                                     <div class="duForm_row">
-                                        <dt><label for="du-early">アーリーチェックイン</label></dt>
-                                        <dd>
-                                            <select id="du-early" name="earlyHours">
-                                                <option value="0">なし（10:00から）</option>
-                                                <option value="1">9:00から（+5,000円）</option>
-                                                <option value="2">8:00から（+10,000円）</option>
-                                            </select>
-                                        </dd>
-                                    </div>
-                                    <div class="duForm_row">
-                                        <dt><label for="du-guests">ご利用人数</label></dt>
-                                        <dd>
-                                            <input id="du-guests" name="guests" type="number" inputmode="numeric" min="1" max="30" required /> <span>名</span>
-                                            <p class="duForm_error" data-error="guests"></p>
-                                        </dd>
-                                    </div>
-                                    <div class="duForm_row">
                                         <dt><label for="du-name">お名前</label></dt>
                                         <dd>
                                             <input id="du-name" name="name" type="text" autocomplete="name" maxlength="60" required />
                                             <p class="duForm_error" data-error="name"></p>
-                                        </dd>
-                                    </div>
-                                    <div class="duForm_row">
-                                        <dt><label for="du-email">メールアドレス</label></dt>
-                                        <dd>
-                                            <input id="du-email" name="email" type="email" autocomplete="email" maxlength="254" required />
-                                            <p class="duForm_error" data-error="email"></p>
                                         </dd>
                                     </div>
                                     <div class="duForm_row">
@@ -132,14 +115,79 @@ const sections = [
                                         </dd>
                                     </div>
                                     <div class="duForm_row">
+                                        <dt><label for="du-email">メールアドレス</label></dt>
+                                        <dd>
+                                            <input id="du-email" name="email" type="email" autocomplete="email" maxlength="254" required />
+                                            <p class="duForm_error" data-error="email"></p>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="du-address">ご住所</label></dt>
+                                        <dd>
+                                            <input id="du-address" name="address" type="text" autocomplete="street-address" maxlength="200" required />
+                                            <p class="duForm_error" data-error="address"></p>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt>ペット（犬）の同伴</dt>
+                                        <dd>
+                                            <div class="duForm_inline">
+                                                <label>体重10kg未満
+                                                    <select id="du-pets-small" name="petsSmall">
+                                                        <option value="0">なし</option>
+                                                        <option value="1">1頭</option>
+                                                        <option value="2">2頭</option>
+                                                        <option value="3">3頭</option>
+                                                        <option value="4">4頭</option>
+                                                        <option value="5">5頭</option>
+                                                    </select>
+                                                </label>
+                                                <label>体重10kg以上
+                                                    <select id="du-pets-large" name="petsLarge">
+                                                        <option value="0">なし</option>
+                                                        <option value="1">1頭</option>
+                                                        <option value="2">2頭</option>
+                                                    </select>
+                                                </label>
+                                            </div>
+                                            <small class="duForm_hint">1頭につき2,000円（体重10kg以上は3,000円）。合計5頭まで、うち体重10kg以上は2頭までです。</small>
+                                            <label class="duForm_agree --inline js--none" id="du-agree-pet-wrap">
+                                                <input type="checkbox" id="du-agree-pet" name="agreePet" />
+                                                <span><a href="/terms-policies/#pet" target="_blank" rel="noopener noreferrer">ペット同伴規約</a>に同意します。</span>
+                                            </label>
+                                            <p class="duForm_error" data-error="pets"></p>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="du-guests">ご利用人数</label></dt>
+                                        <dd>
+                                            <input id="du-guests" name="guests" type="number" inputmode="numeric" min="1" max="30" required /> <span>名</span>
+                                            <p class="duForm_error" data-error="guests"></p>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="du-early">アーリーチェックイン</label></dt>
+                                        <dd>
+                                            <select id="du-early" name="earlyHours">
+                                                <option value="0">利用しない（10:00から入室）</option>
+                                                <option value="1">9:00から入室（+5,000円）</option>
+                                                <option value="2">8:00から入室（+10,000円）</option>
+                                            </select>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
                                         <dt><label for="du-note">ご要望・ご質問<small>（任意）</small></label></dt>
                                         <dd><textarea id="du-note" name="note" rows="3" maxlength="500"></textarea></dd>
                                     </div>
                                     <div class="duForm_row --total">
                                         <dt>お支払い金額</dt>
-                                        <dd><output id="du-total" class="duForm_value"></output> <small>（税込）</small></dd>
+                                        <dd>
+                                            <output id="du-total" class="duForm_value"></output> <small>（税込）</small>
+                                            <small class="duForm_hint" id="du-breakdown"></small>
+                                        </dd>
                                     </div>
                                 </dl>
+                                <p class="duForm_notice">当施設は旅館業に基づき営業しているため日帰り利用の場合でも利用者全員の情報入力をお願いしており、チェックインまでに完了するようお願いします。<br />入力フォームのURLは、ご予約の確定後にメールでお送りします。</p>
                                 <label class="duForm_agree">
                                     <input type="checkbox" id="du-agree" name="agree" />
                                     <span>「ご利用にあたって」「キャンセル規定」および<a href="/terms-policies/#team" target="_blank" rel="noopener noreferrer">利用規約</a>に同意します。</span>
@@ -162,11 +210,12 @@ const sections = [
                     <div class="dayuse_block">
                         <ol>
                             <li>ご利用時間は10:00〜22:00です。22:00までにご退出ください。</li>
-                            <li>玄関の暗証番号は、スマートロック（RemoteLOCK）からのメールでお知らせします。暗証番号はご利用日のみ有効です。</li>
+                            <li>入室方法と玄関の暗証番号は、ご利用日の前日にメールでご案内します。</li>
+                            <li>当施設は旅館業に基づき営業しているため日帰り利用の場合でも利用者全員の情報入力をお願いしており、チェックインまでに完了するようお願いします。入力フォームのURLは、ご予約の確定後にメールでお送りします。</li>
                             <li>BBQ・焚き火は、デッキ奥の砂利スペースでのみご利用いただけます。室内・デッキ上での火気の使用はできません。</li>
                             <li>建物内は全面禁煙です。</li>
                             <li>住宅地の中にあります。屋外での大きな声や音楽は、時間帯にかかわらずお控えください。</li>
-                            <li>ペットの同伴をご希望の場合は、ご予約の前にお問い合わせください。</li>
+                            <li>ペット（犬）を同伴される場合は、ご予約時に頭数をお選びください。ご利用には<a href="/terms-policies/#pet">ペット同伴規約</a>が適用されます。</li>
                             <li>ご利用にあたっては、当施設の<a href="/terms-policies/#team">利用規約</a>が適用されます。</li>
                         </ol>
                     </div>
