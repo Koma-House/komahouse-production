@@ -254,13 +254,14 @@ export async function dayuseThanks_init() {
     const [y, m, d] = bk.date.split("-").map(Number);
     const set = (id: string, text: string) => { const el = $(id); if (el) el.textContent = text; };
     set("du-t-id", bk.id);
-    set("du-t-date", `${y}年${m}月${d}日（${DOW[bk.dow]}）`);
-    set("du-t-time", `${bk.startHour}:00〜${bk.endHour}:00`);
+    // 宿泊（/stay/thanks/）のときは、サーバーが作った文言（期間・チェックイン／アウト）を使う
+    set("du-t-date", bk.dateText ?? `${y}年${m}月${d}日（${DOW[bk.dow]}）`);
+    set("du-t-time", bk.timeText ?? `${bk.startHour}:00〜${bk.endHour}:00`);
     set("du-t-guests", `${bk.guests}名`);
     set("du-t-pets", bk.pets ?? "なし");
     const roster = $<HTMLAnchorElement>("du-t-roster");
     if (roster) {
-      roster.href = `/dayuse/guests/?b=${encodeURIComponent(b)}&k=${encodeURIComponent(k)}`;
+      roster.href = `/${bk.kind === "stay" ? "stay" : "dayuse"}/guests/?b=${encodeURIComponent(b)}&k=${encodeURIComponent(k)}`;
       if (bk.rosterDone) roster.textContent = "ご利用者情報を確認・修正する";
     }
     set("du-t-name", `${bk.name} 様`);
@@ -306,8 +307,8 @@ export async function dayuseGuests_init() {
   const [y, m, d] = bk.date.split("-").map(Number);
   const set = (id: string, text: string) => { const el = $(id); if (el) el.textContent = text; };
   set("du-r-id", bk.id);
-  set("du-r-date", `${y}年${m}月${d}日（${DOW[bk.dow]}）`);
-  set("du-r-time", `${bk.startHour}:00〜${bk.endHour}:00`);
+  set("du-r-date", bk.dateText ?? `${y}年${m}月${d}日（${DOW[bk.dow]}）`);
+  set("du-r-time", bk.timeText ?? `${bk.startHour}:00〜${bk.endHour}:00`);
   set("du-r-guests", `${bk.guests}名`);
 
   const saved: Person[] = data.guests ?? [];
@@ -402,7 +403,7 @@ export async function dayuseGuests_init() {
 
   if (!data.editable) {
     form.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button").forEach((el) => { el.disabled = true; });
-    say("ご利用日を過ぎたため、内容の変更はできません。");
+    say(bk.kind === "stay" ? "チェックアウト日を過ぎたため、内容の変更はできません。" : "ご利用日を過ぎたため、内容の変更はできません。");
   } else if (data.done) {
     say("ご利用者情報は登録済みです。内容を修正する場合は、書き換えて「この内容で登録する」を押してください。");
     submit.textContent = "修正した内容で登録する";
