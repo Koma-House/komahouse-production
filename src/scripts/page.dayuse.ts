@@ -132,7 +132,7 @@ export async function dayuse_init() {
       }
       cell.setAttribute("aria-label", `${dateLabel(day)} ${open ? `予約できます ${yen(day.price)}` : upcoming ? `受付前 ${opens}` : "予約できません"}`);
       if (opens) cell.title = opens;
-      cell.innerHTML = `<span class="duCal_date">${m}/${d}</span><span class="duCal_mark">${open ? "○" : upcoming ? "－" : "×"}</span><span class="duCal_price">${open ? `${day.price / 10000}万円` : upcoming ? "受付前" : "&nbsp;"}</span>`;
+      cell.innerHTML = `<span class="duCal_date">${m}/${d}</span><span class="duCal_mark">${open ? "○" : upcoming ? "－" : "×"}</span><span class="duCal_price">${open ? yen(day.price) : upcoming ? "受付前" : "&nbsp;"}</span>`;
       cell.addEventListener("click", () => select(day));
       calendar!.appendChild(cell);
       buttons.push(cell);
