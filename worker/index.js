@@ -20,8 +20,10 @@
 //   その時間だけ使える暗証番号が発行され、予約者にメールで届く。
 //   登録するURL（鍵つき）は管理ページ /dayuse/admin/ に表示される。
 //
-// 宿泊予約ページ（/stay/）の空き状況もここで返す（/dayuse/api/stay）。
-//   宿泊の予約・決済は AirHost で行うため、返すのは「日付ごとの空き」だけ。
+// 宿泊予約（/stay/）もこの API で受ける（予約の kind が "stay"）。
+//   /dayuse/api/stay で空き状況と料金の設定を返し、/dayuse/api/book に kind:"stay" を送ると宿泊として登録する。
+//   日帰りと宿泊は同じ表（bookings）に入れ、互いに重ならないように確認する。
+//   他サイト（AirHost 経由の予約）とは、AirHost の iCal の読み込みと calendar.ics の書き出しで合わせる。
 import { DurableObject } from "cloudflare:workers";
 
 // ---------------------------------------------------------------- 設定
@@ -45,9 +47,23 @@ const DEFAULTS = {
   MAIL_RETRY_MIN: 10, // 自動メールの送信に失敗したとき、やり直すまでの分数
   LOCK_LEAD_MIN: 30, // 暗証番号は利用開始の30分前から有効（10:00開始なら 9:30）
   LOCK_TRAIL_MIN: 30, // 暗証番号は利用終了の30分後まで有効（22:00終了なら 22:30）
-  STAY_WINDOW_DAYS: 180, // 宿泊の空き状況を「予約できる」と表示する範囲（AirHost の販売期間に合わせる）
-  STAY_MIN_LEAD_DAYS: 1, // 宿泊は翌日以降の日付から表示（当日は受付終了として表示）
+  STAY_WINDOW_DAYS: 180, // 宿泊は180日先のチェックインまで受付
+  STAY_MIN_LEAD_DAYS: 1, // 宿泊は翌日以降のチェックインから受付（当日は受付終了）
+  STAY_CHECKIN_HOUR: 14,
+  STAY_CHECKOUT_HOUR: 11,
+  STAY_MAX_GUESTS: 10,
+  STAY_MAX_NIGHTS: 5,
+  STAY_PEAK_RATE: 10, // 金・土・祝前日の割増（%）
+  STAY_PEAK_RATE_LARGE: 15, // 同上・5名以上のとき（%）
+  STAY_EARLY_DAYS: 14, // 1〜3名は、チェックイン日の14日前から通常料金
+  STAY_EARLY_RATE: 20, // それより前に予約するときの割増（%）
+  STAY_LONG_OFF: 30, // 連泊の2泊目以降の割引（%）
 };
+
+// 宿泊の基本料金（1泊・一棟・税込）。[この人数まで, 料金]
+const STAY_TIERS = [[2, 46000], [3, 69000], [4, 89000], [10, 105000]];
+// ハイシーズン料金（今後設定）。例: { from: "2027-08-07", to: "2027-08-15", rate: 20 } … その期間の泊を rate% 割増
+const STAY_SEASONS = [];
 
 // 国民の祝日（振替休日を含む）。毎年末に翌々年分を追加する。
 const HOLIDAYS = new Set([
@@ -102,6 +118,30 @@ const fincodeDateTime = (ms) => {
 export function priceFor(ymd, earlyHours, c = DEFAULTS, petsSmall = 0, petsLarge = 0) {
   const base = isHolidayRate(ymd) ? c.PRICE_HOLIDAY : c.PRICE_WEEKDAY;
   return base + earlyHours * c.EARLY_PER_HOUR + petsSmall * c.PET_FEE + petsLarge * c.PET_FEE_LARGE;
+}
+
+// 宿泊料金。1泊ごとに「基本料金（人数）→ 金土祝前日の割増 → ハイシーズン → 早期予約の割増（1〜3名）→ 連泊割引」の順に掛ける。
+export const isStayPeak = (ymd) => dowOf(ymd) === 5 || dowOf(ymd) === 6 || HOLIDAYS.has(addDays(ymd, 1));
+export function stayQuote(checkIn, nights, guests, today, c = DEFAULTS, petsSmall = 0, petsLarge = 0) {
+  const base = (STAY_TIERS.find(([max]) => guests <= max) || STAY_TIERS[STAY_TIERS.length - 1])[1];
+  const early = guests <= 3 && Math.round((toUtcMs(checkIn) - toUtcMs(today)) / 86400000) > c.STAY_EARLY_DAYS;
+  const list = [];
+  let room = 0;
+  for (let i = 0; i < nights; i++) {
+    const date = addDays(checkIn, i);
+    const peak = isStayPeak(date);
+    const season = STAY_SEASONS.find((x) => x.from <= date && date <= x.to);
+    let p = base;
+    if (peak) p = (p * (100 + (guests >= 5 ? c.STAY_PEAK_RATE_LARGE : c.STAY_PEAK_RATE))) / 100;
+    if (season) p = (p * (100 + season.rate)) / 100;
+    if (early) p = (p * (100 + c.STAY_EARLY_RATE)) / 100;
+    if (i >= 1) p = (p * (100 - c.STAY_LONG_OFF)) / 100;
+    const price = Math.round(p);
+    room += price;
+    list.push({ date, peak, season: Boolean(season), discounted: i >= 1, price });
+  }
+  const pets = (petsSmall * c.PET_FEE + petsLarge * c.PET_FEE_LARGE) * nights;
+  return { base, early, nights: list, room, pets, total: room + pets };
 }
 
 // ---------------------------------------------------------------- iCal
@@ -220,6 +260,8 @@ export class BookingStore extends DurableObject {
       ["address", "TEXT"], ["pets_small", "INTEGER NOT NULL DEFAULT 0"], ["pets_large", "INTEGER NOT NULL DEFAULT 0"],
       ["confirm_mail_at", "INTEGER"], ["remind_mail_at", "INTEGER"], ["mail_attempts", "INTEGER NOT NULL DEFAULT 0"], ["mail_error", "TEXT"],
       ["roster_done_at", "INTEGER"],
+      ["kind", "TEXT NOT NULL DEFAULT 'dayuse'"], // 'dayuse'（日帰り・手動ブロック）または 'stay'（宿泊。date はチェックイン日）
+      ["nights", "INTEGER NOT NULL DEFAULT 0"], // 宿泊の泊数
     ]) {
       if (have && have.has(name)) continue;
       try { this.sql.exec(`ALTER TABLE bookings ADD COLUMN ${name} ${def}`); } catch (_) { /* すでにある */ }
@@ -321,17 +363,16 @@ export class BookingStore extends DurableObject {
       } else {
         // 解放後に支払いが完了した場合: 日付がまだ空いていれば確定、埋まっていれば要対応として記録
         try {
-          const free = this.sql.exec(`SELECT COUNT(*) AS n FROM bookings WHERE date IN (?,?,?) AND status IN ${ACTIVE}`, addDays(b.date, -1), b.date, addDays(b.date, 1)).one().n === 0;
-          if (!free) throw new Error("taken");
+          if (!this.ownFree(b.kind, b.date, b.nights, b.id)) throw new Error("taken");
           this.sql.exec("UPDATE bookings SET status='confirmed', confirmed_at=?, pay_type=? WHERE id=?", now, pay.payType, b.id);
         } catch (_) {
           this.sql.exec("UPDATE bookings SET status='paid_conflict', confirmed_at=?, pay_type=? WHERE id=?", now, pay.payType, b.id);
-          await this.notify(`【要対応】日帰り予約 ${b.id}（${b.date}・${b.name} 様）は決済済みですが、日付が埋まっています。fincodeで返金をお願いします。`);
+          await this.notify(`【要対応】${this.kindJa(b)}予約 ${b.id}（${b.date}・${b.name} 様）は決済済みですが、日付が埋まっています。fincodeで返金をお願いします。`);
           return "paid_conflict";
         }
       }
       const fresh = this.get(b.id);
-      await this.notify(`【日帰り予約が確定しました】${fresh.date}（${fresh.early_hours ? `${this.cfg.START_HOUR - fresh.early_hours}:00` : `${this.cfg.START_HOUR}:00`}〜${this.cfg.END_HOUR}:00）\n${fresh.name} 様／${fresh.guests}名／${this.petsLabel(fresh)}／${yen(fresh.amount)}円\nTEL ${fresh.phone}／${fresh.email}\n${fresh.address || ""}\n予約番号 ${fresh.id}${fresh.note ? `\n備考: ${fresh.note}` : ""}`);
+      await this.notify(`【${this.kindJa(fresh)}予約が確定しました】${this.whenText(fresh)}\n${fresh.name} 様／${fresh.guests}名／${this.petsLabel(fresh)}／${yen(fresh.amount)}円\nTEL ${fresh.phone}／${fresh.email}\n${fresh.address || ""}\n予約番号 ${fresh.id}${fresh.note ? `\n備考: ${fresh.note}` : ""}`);
       await this.kick(); // 予約完了メールを送る（アラームで実行。失敗したら自動で再送）
       return "confirmed";
     }
@@ -358,6 +399,42 @@ export class BookingStore extends DurableObject {
   get(id) {
     const rows = this.sql.exec("SELECT * FROM bookings WHERE id=?", id).toArray();
     return rows[0] || null;
+  }
+
+  // ---- 日帰りと宿泊の重なり
+  // 日帰り D は、D-1・D・D+1 の日帰り、および D を含む宿泊（チェックイン日〜チェックアウト日）と重なる。
+  // 宿泊 [C, C+n) は、C〜C+n の日帰り、および泊が重なる宿泊と重なる。
+  ownFree(kind, date, nights, excludeId = "") {
+    if (kind === "stay") {
+      const out = addDays(date, nights);
+      return this.sql.exec(
+        `SELECT COUNT(*) AS n FROM bookings WHERE status IN ${ACTIVE} AND id != ? AND (
+           (kind != 'stay' AND date >= ? AND date <= ?) OR
+           (kind = 'stay' AND date < ? AND date(date, '+' || nights || ' days') > ?))`,
+        excludeId, date, out, out, date,
+      ).one().n === 0;
+    }
+    return this.sql.exec(
+      `SELECT COUNT(*) AS n FROM bookings WHERE status IN ${ACTIVE} AND id != ? AND (
+         (kind != 'stay' AND date IN (?,?,?)) OR
+         (kind = 'stay' AND date <= ? AND date(date, '+' || nights || ' days') >= ?))`,
+      excludeId, addDays(date, -1), date, addDays(date, 1), date, date,
+    ).one().n === 0;
+  }
+  // 受付中・確定済みの予約を、日帰りの日付と宿泊の期間に分けて返す
+  ownOccupancy() {
+    const days = new Set(), stays = [];
+    for (const r of this.sql.exec(`SELECT date,kind,nights FROM bookings WHERE status IN ${ACTIVE} AND date >= ?`, addDays(todayJst(), -10)).toArray()) {
+      if (r.kind === "stay") stays.push({ start: r.date, end: addDays(r.date, r.nights) });
+      else days.add(r.date);
+    }
+    return { days, stays };
+  }
+  kindJa(b) { return b.kind === "stay" ? "宿泊" : "日帰り"; }
+  whenText(b) {
+    const c = this.cfg;
+    if (b.kind === "stay") return `${b.date} 〜 ${addDays(b.date, b.nights)}（${b.nights}泊）`;
+    return `${b.date}（${c.START_HOUR - b.early_hours}:00〜${c.END_HOUR}:00）`;
   }
 
   async notify(text) {
@@ -392,10 +469,18 @@ export class BookingStore extends DurableObject {
     if (!s && !l) return "ペットなし";
     return `犬${s + l}頭（${[s ? `10kg未満 ${s}頭` : "", l ? `10kg以上 ${l}頭` : ""].filter(Boolean).join("、")}）`;
   }
-  rosterUrl(b) { return `${this.cfg.SITE_ORIGIN}/dayuse/guests/?b=${b.id}&k=${b.token}`; }
+  rosterUrl(b) { return `${this.cfg.SITE_ORIGIN}/${b.kind === "stay" ? "stay" : "dayuse"}/guests/?b=${b.id}&k=${b.token}`; }
   dateJa(ymd) { return `${+ymd.slice(0, 4)}年${+ymd.slice(5, 7)}月${+ymd.slice(8, 10)}日（${"日月火水木金土"[dowOf(ymd)]}）`; }
   summaryLines(b) {
     const c = this.cfg;
+    if (b.kind === "stay") return [
+      `予約番号：${b.id}`,
+      `チェックイン：${this.dateJa(b.date)} ${c.STAY_CHECKIN_HOUR}:00〜`,
+      `チェックアウト：${this.dateJa(addDays(b.date, b.nights))} ${c.STAY_CHECKOUT_HOUR}:00まで`,
+      `ご宿泊：${b.nights}泊`,
+      `ご宿泊人数：${b.guests}名`,
+      `ペット：${this.petsLabel(b).replace("ペットなし", "なし")}`,
+    ];
     return [
       `予約番号：${b.id}`,
       `ご利用日：${this.dateJa(b.date)}`,
@@ -410,9 +495,88 @@ export class BookingStore extends DurableObject {
     return ["――――――――――――", "KOMA HOUSE（呼間）", "千葉県木更津市文京2丁目6番6号", c.CONTACT_EMAIL, "https://koma-house.com/"];
   }
   static get ROSTER_NOTICE() { return "当施設は旅館業に基づき営業しているため日帰り利用の場合でも利用者全員の情報入力をお願いしており、チェックインまでに完了するようお願いします。"; }
+  static get ROSTER_NOTICE_STAY() { return "当施設は旅館業に基づき営業しているため、ご宿泊者全員の情報入力（氏名・住所・電話番号）をお願いしており、チェックインまでに完了するようお願いします。"; }
+  rosterNotice(b) { return b.kind === "stay" ? BookingStore.ROSTER_NOTICE_STAY : BookingStore.ROSTER_NOTICE; }
+  static get STAY_CANCEL_LINES() {
+    return ["チェックイン日の14日前まで：宿泊料金の20%", "13日前〜7日前：50%", "6日前〜前日：75%", "当日・ご連絡なしの不泊：100%"];
+  }
+
+  // 宿泊の予約完了メール
+  stayConfirmMail(b) {
+    const c = this.cfg, o = "https://koma-house.com";
+    const hasPets = (b.pets_small || 0) + (b.pets_large || 0) > 0;
+    const lines = [
+      `${b.name} 様`, "",
+      "このたびは、KOMA HOUSE をご予約いただき、ありがとうございます。",
+      "お支払いの完了を確認し、下記の内容でご予約が確定しました。", "",
+      "■ ご予約内容",
+      ...this.summaryLines(b),
+      `お支払い金額：${yen(b.amount)}円（税込・お支払い済み）`, "",
+      "■ ご宿泊者全員の情報入力のお願い",
+      BookingStore.ROSTER_NOTICE_STAY,
+      "下記のフォームからご入力ください。",
+      this.rosterUrl(b), "",
+    ];
+    if (hasPets) lines.push(
+      "■ ペット同伴について",
+      "ペット同伴規約をご確認のうえ、同意書などの必要書類を、チェックイン日の前日までにご提出ください。",
+      `${o}/legal/pet-policy/`, "",
+    );
+    lines.push(
+      "■ 規約・ご案内",
+      `利用規約：${o}/terms-policies/#team`,
+      `宿泊約款：${o}/terms-policies/#accommodation`,
+      `ペット同伴規約：${o}/terms-policies/#pet`,
+      `キャンセル規定・特定商取引法に基づく表記：${o}/stay/#policy`,
+      `施設利用案内：${o}/legal/guide/`, "",
+      "■ 入室方法について",
+      "入室方法と玄関の暗証番号は、チェックイン日の前日にメールでご案内します。", "",
+      "■ キャンセルについて",
+      "ご予約の確定後は、下記のキャンセル料を申し受けます。",
+      ...BookingStore.STAY_CANCEL_LINES,
+      `キャンセルやご変更は、このメールへの返信、または ${c.CONTACT_EMAIL} までご連絡ください。`, "",
+      ...this.signature(),
+    );
+    return { to: b.email, subject: `【KOMA HOUSE】ご宿泊のご予約が確定しました（${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日から${b.nights}泊）`, text: lines.join("\n") };
+  }
+
+  // 宿泊の前日メール（施設利用案内の再送・入室方法）
+  stayRemindMail(b) {
+    const c = this.cfg, o = "https://koma-house.com";
+    const today = todayJst();
+    const md = `${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日`;
+    const dayWord = b.date <= today ? "本日" : b.date === addDays(today, 1) ? "明日" : "";
+    const lines = [
+      `${b.name} 様`, "",
+      dayWord ? `${dayWord}は、KOMA HOUSE のチェックイン日です。ご来館をお待ちしております。` : `${md}からのKOMA HOUSE のご宿泊について、ご案内いたします。ご来館をお待ちしております。`, "",
+      "■ ご予約内容",
+      ...this.summaryLines(b), "",
+      "■ 入室方法",
+      "玄関ドアのスマートロックに暗証番号を入力して解錠し、ご入室ください。",
+      "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
+      `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} までご連絡ください。`,
+      "※ 暗証番号は、チェックインからチェックアウトまで有効です。解錠後、30分ほどで自動的に施錠されます。", "",
+      "■ 施設利用案内",
+      `${o}/legal/guide/`,
+      "館内設備の使い方（サウナ・水風呂・BBQなど）を掲載しています。ご来館の前にご一読ください。", "",
+      "■ 住所・駐車場",
+      "千葉県木更津市文京2丁目6番6号",
+      "お車は建物裏のスペースにお停めください。路上駐車はご遠慮ください。", "",
+    ];
+    if (b.roster_done_at) lines.push("■ ご宿泊者情報", "ご入力ありがとうございました。内容の変更は、下記のフォームから行えます。", this.rosterUrl(b), "");
+    else lines.push("■ ご宿泊者情報のご入力がお済みでない場合", BookingStore.ROSTER_NOTICE_STAY, this.rosterUrl(b), "");
+    lines.push(
+      "■ チェックアウト",
+      `${this.dateJa(addDays(b.date, b.nights))} ${c.STAY_CHECKOUT_HOUR}:00までにご退出ください。お帰りの際は、戸締まりと消灯のご確認をお願いします。`, "",
+      `ご不明な点は、このメールへの返信、または ${c.CONTACT_EMAIL} までご連絡ください。`, "",
+      ...this.signature(),
+    );
+    return { to: b.email, subject: `【KOMA HOUSE】${dayWord ? `${dayWord}からの` : ""}ご宿泊のご案内（${md}チェックイン）`, text: lines.join("\n") };
+  }
 
   // 予約完了メール
   confirmMail(b) {
+    if (b.kind === "stay") return this.stayConfirmMail(b);
     const c = this.cfg, o = "https://koma-house.com";
     const hasPets = (b.pets_small || 0) + (b.pets_large || 0) > 0;
     const lines = [
@@ -451,6 +615,7 @@ export class BookingStore extends DurableObject {
 
   // 前日メール（施設利用案内の再送・入室方法）
   remindMail(b) {
+    if (b.kind === "stay") return this.stayRemindMail(b);
     const c = this.cfg, o = "https://koma-house.com";
     const today = todayJst();
     const md = `${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日`;
@@ -519,7 +684,7 @@ export class BookingStore extends DurableObject {
           const attempts = (row.mail_attempts || 0) + 1;
           console.error("mail failed", row.id, attempts, err);
           this.sql.exec("UPDATE bookings SET mail_attempts=?, mail_error=? WHERE id=?", attempts, String(err && err.message ? err.message : err).slice(0, 300), row.id);
-          if (attempts >= MAX_ATTEMPTS) await this.notify(`【要対応】日帰り予約 ${row.id}（${row.date}・${row.name} 様）への自動メールを送れませんでした。管理ページから再送してください。`);
+          if (attempts >= MAX_ATTEMPTS) await this.notify(`【要対応】${this.kindJa(row)}予約 ${row.id}（${row.date}・${row.name} 様）への自動メールを送れませんでした。管理ページから再送してください。`);
         }
       }
     }
@@ -550,15 +715,15 @@ export class BookingStore extends DurableObject {
     // カレンダーは翌々月の末日まで見せる。予約できるのは WINDOW_DAYS 日先までで、その先は「受付前」。
     const last = new Date(Date.UTC(+today.slice(0, 4), +today.slice(5, 7) + 2, 0)).toISOString().slice(0, 10);
     const span = Math.max(c.WINDOW_DAYS, Math.round((toUtcMs(last) - toUtcMs(today)) / 86400000));
-    const from = addDays(today, -1), to = addDays(today, span + 1);
-    const own = new Set(this.sql.exec(`SELECT date FROM bookings WHERE status IN ${ACTIVE} AND date BETWEEN ? AND ?`, from, to).toArray().map((r) => r.date));
+    const own = this.ownOccupancy();
+    const blocks = [...events, ...own.stays]; // 他サイトの宿泊と、このサイトで受けた宿泊
     const days = [];
     for (let i = 0; i <= span; i++) {
       const date = addDays(today, i);
       let status = i > c.WINDOW_DAYS ? "upcoming" : "open";
       if (i < c.MIN_LEAD_DAYS) status = "closed";
-      else if (own.has(date) || own.has(addDays(date, -1)) || own.has(addDays(date, 1))) status = "full";
-      else if (events.some((ev) => stayBlocksDay(ev, date))) status = "full";
+      else if (own.days.has(date) || own.days.has(addDays(date, -1)) || own.days.has(addDays(date, 1))) status = "full";
+      else if (blocks.some((ev) => stayBlocksDay(ev, date))) status = "full";
       const day = { date, dow: dowOf(date), holidayRate: isHolidayRate(date), price: priceFor(date, 0, c), status };
       if (status === "upcoming") day.opensOn = addDays(date, -c.WINDOW_DAYS); // この日から受付
       days.push(day);
@@ -573,6 +738,11 @@ export class BookingStore extends DurableObject {
       earlyPerHour: c.EARLY_PER_HOUR, earlyMaxHours: c.EARLY_MAX_HOURS, windowDays: c.WINDOW_DAYS,
       minLeadDays: c.MIN_LEAD_DAYS, refundDays: c.REFUND_DAYS, maxGuests: c.MAX_GUESTS, mode: c.FINCODE_ENV,
       petFee: c.PET_FEE, petFeeLarge: c.PET_FEE_LARGE, petMax: c.PET_MAX, petLargeMax: c.PET_LARGE_MAX,
+      stay: {
+        checkinHour: c.STAY_CHECKIN_HOUR, checkoutHour: c.STAY_CHECKOUT_HOUR, maxGuests: c.STAY_MAX_GUESTS, maxNights: c.STAY_MAX_NIGHTS,
+        tiers: STAY_TIERS, peakRate: c.STAY_PEAK_RATE, peakRateLarge: c.STAY_PEAK_RATE_LARGE,
+        earlyDays: c.STAY_EARLY_DAYS, earlyRate: c.STAY_EARLY_RATE, longOff: c.STAY_LONG_OFF, windowDays: c.STAY_WINDOW_DAYS,
+      },
     };
   }
 
@@ -589,34 +759,42 @@ export class BookingStore extends DurableObject {
     }
   }
 
-  // ------------------------------------------------------------ 宿泊の空き状況（/stay/ ページ用）
-  // 宿泊の予約・決済は AirHost で行う。ここでは AirHost の iCal と日帰り予約から、
-  // 「その日に泊まれるか（その日の夜が空いているか）」だけを返す。個人情報は含まない。
-  async handleStay() {
+  // ------------------------------------------------------------ 宿泊の空き状況
+  // その日に泊まれるか（その日の夜が空いているか）を返す。個人情報は含まない。
+  async computeNights({ forceAirhost = false } = {}) {
     const c = this.cfg;
-    if (!this.env.AIRHOST_ICAL_URL) return json({ ok: true, ready: false, nights: [] });
+    const today = todayJst();
+    const events = await this.airhostEvents({ maxAgeMs: forceAirhost ? 0 : 5 * 60000 });
+    const own = this.ownOccupancy();
+    const blocks = [...events, ...own.stays];
+    // 受付範囲の最終日が入っている月の末日まで見せる（その先は「受付前」）
+    const edge = addDays(today, c.STAY_WINDOW_DAYS);
+    const last = new Date(Date.UTC(+edge.slice(0, 4), +edge.slice(5, 7), 0)).toISOString().slice(0, 10);
+    const span = Math.round((toUtcMs(last) - toUtcMs(today)) / 86400000);
+    const nights = [];
+    for (let i = 0; i <= span; i++) {
+      const date = addDays(today, i);
+      let status = "open";
+      if (i < c.STAY_MIN_LEAD_DAYS) status = "closed";
+      else if (i > c.STAY_WINDOW_DAYS) status = "upcoming";
+      // 宿泊が入っている夜、または日帰り（当日・翌日）と重なる夜は満室
+      else if (blocks.some((ev) => ev.start <= date && date < ev.end) || own.days.has(date) || own.days.has(addDays(date, 1))) status = "full";
+      const season = STAY_SEASONS.find((x) => x.from <= date && date <= x.to);
+      nights.push({ date, dow: dowOf(date), holiday: HOLIDAYS.has(date), peak: isStayPeak(date), seasonRate: season ? season.rate : 0, status });
+    }
+    return { today, nights };
+  }
+
+  async handleStay() {
+    if (!this.env.AIRHOST_ICAL_URL) return json({ ok: true, ready: false, bookable: false, config: this.publicConfig(), nights: [] });
+    await this.sweep();
+    await this.ensureMailScheduled();
     try {
-      const today = todayJst();
-      const events = await this.airhostEvents({ maxAgeMs: 5 * 60000 });
-      // 受付範囲の最終日が入っている月の末日まで見せる（その先は「受付前」）
-      const edge = addDays(today, c.STAY_WINDOW_DAYS);
-      const last = new Date(Date.UTC(+edge.slice(0, 4), +edge.slice(5, 7), 0)).toISOString().slice(0, 10);
-      const span = Math.round((toUtcMs(last) - toUtcMs(today)) / 86400000);
-      const own = new Set(this.sql.exec(`SELECT date FROM bookings WHERE status IN ${ACTIVE} AND date BETWEEN ? AND ?`, today, addDays(last, 2)).toArray().map((r) => r.date));
-      const nights = [];
-      for (let i = 0; i <= span; i++) {
-        const date = addDays(today, i);
-        let status = "open";
-        if (i < c.STAY_MIN_LEAD_DAYS) status = "closed";
-        else if (i > c.STAY_WINDOW_DAYS) status = "upcoming";
-        // 宿泊 [start, end) が入っている夜、または日帰り（当日・翌日）と重なる夜は満室
-        else if (events.some((ev) => ev.start <= date && date < ev.end) || own.has(date) || own.has(addDays(date, 1))) status = "full";
-        nights.push({ date, dow: dowOf(date), holiday: HOLIDAYS.has(date), status });
-      }
-      return json({ ok: true, ready: true, today, windowDays: c.STAY_WINDOW_DAYS, nights });
+      const { today, nights } = await this.computeNights();
+      return json({ ok: true, ready: true, bookable: this.ready(), today, nights, config: this.publicConfig() });
     } catch (err) {
       console.error("stay availability failed", err);
-      return json({ ok: true, ready: false, reason: "calendar_unavailable", nights: [] });
+      return json({ ok: true, ready: false, bookable: false, reason: "calendar_unavailable", config: this.publicConfig(), nights: [] });
     }
   }
 
@@ -627,8 +805,11 @@ export class BookingStore extends DurableObject {
     let body;
     try { body = await request.json(); } catch (_) { return json({ ok: false, error: "bad_request", message: "入力内容を確認してください。" }, 400); }
 
+    const stay = body.kind === "stay";
     const date = body.date;
-    const early = Number(body.earlyHours || 0);
+    const early = stay ? 0 : Number(body.earlyHours || 0);
+    const nights = stay ? Number(body.nights) : 0;
+    const maxGuests = stay ? c.STAY_MAX_GUESTS : c.MAX_GUESTS;
     const guests = Number(body.guests);
     const name = String(body.name || "").trim();
     const email = String(body.email || "").trim();
@@ -638,9 +819,10 @@ export class BookingStore extends DurableObject {
     const petsSmall = Number(body.petsSmall || 0);
     const petsLarge = Number(body.petsLarge || 0);
     const errors = {};
-    if (!isYmd(date)) errors.date = "ご利用日を選択してください。";
+    if (!isYmd(date)) errors.date = stay ? "チェックイン日を選択してください。" : "ご利用日を選択してください。";
+    if (stay && (!Number.isInteger(nights) || nights < 1 || nights > c.STAY_MAX_NIGHTS)) errors.date = `ご宿泊は1〜${c.STAY_MAX_NIGHTS}泊でお選びください。`;
     if (!Number.isInteger(early) || early < 0 || early > c.EARLY_MAX_HOURS) errors.earlyHours = "アーリーチェックインの時間を確認してください。";
-    if (!Number.isInteger(guests) || guests < 1 || guests > c.MAX_GUESTS) errors.guests = `ご利用人数は1〜${c.MAX_GUESTS}名で入力してください。`;
+    if (!Number.isInteger(guests) || guests < 1 || guests > maxGuests) errors.guests = `${stay ? "ご宿泊人数" : "ご利用人数"}は1〜${maxGuests}名で入力してください。`;
     if (name.length < 1 || name.length > 60) errors.name = "お名前を入力してください。";
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) errors.email = "メールアドレスを確認してください。";
     if (!/^\+?\d{10,15}$/.test(phone)) errors.phone = "電話番号を確認してください。";
@@ -667,33 +849,49 @@ export class BookingStore extends DurableObject {
     }
 
     // 直前に AirHost の最新カレンダーで再確認
-    let day;
+    let open = false, today;
     try {
-      const { days } = await this.computeDays({ forceAirhost: true });
-      day = days.find((d) => d.date === date);
+      if (stay) {
+        const r = await this.computeNights({ forceAirhost: true });
+        today = r.today;
+        open = true;
+        for (let i = 0; i < nights; i++) {
+          const n = r.nights.find((x) => x.date === addDays(date, i));
+          if (!n || n.status !== "open") open = false;
+        }
+      } else {
+        const { days } = await this.computeDays({ forceAirhost: true });
+        const day = days.find((d) => d.date === date);
+        open = Boolean(day && day.status === "open");
+      }
     } catch (err) {
       console.error("airhost check failed", err);
       return json({ ok: false, error: "calendar_unavailable", message: "空き状況を確認できませんでした。時間をおいてお試しください。" }, 503);
     }
-    if (!day || day.status !== "open") return json({ ok: false, error: "unavailable", message: "申し訳ありません。この日は予約を受け付けられません。別の日をお選びください。" }, 409);
+    if (!open) return json({ ok: false, error: "unavailable", message: stay ? "申し訳ありません。この日程は予約を受け付けられません。別の日程をお選びください。" : "申し訳ありません。この日は予約を受け付けられません。別の日をお選びください。" }, 409);
 
     const now = Date.now();
-    const id = `DU${date.replace(/-/g, "")}${randomString(10)}`;
+    const id = `${stay ? "ST" : "DU"}${date.replace(/-/g, "")}${randomString(10)}`;
     const token = randomString(32, "0123456789abcdef");
-    const amount = priceFor(date, early, c, petsSmall, petsLarge);
+    const amount = stay ? stayQuote(date, nights, guests, today, c, petsSmall, petsLarge).total : priceFor(date, early, c, petsSmall, petsLarge);
+    // 宿泊は、画面に出ていた金額と違うとき（日付が変わって早期予約の割増が外れた等）は、決済に進めずに知らせる
+    if (stay && body.amount !== undefined && Number(body.amount) !== amount) {
+      return json({ ok: false, error: "price_changed", amount, message: `料金が更新されました（${yen(amount)}円）。内容をご確認のうえ、もう一度お進みください。` }, 409);
+    }
     const expiresAt = now + c.HOLD_MINUTES * 60000;
 
-    // 前後の日も含めて空いているときだけ登録（一意制約と合わせて二重予約を防ぐ）
-    try {
-      this.sql.exec(
-        `INSERT INTO bookings (id,date,status,early_hours,guests,name,email,phone,note,amount,token,ip_hash,created_at,expires_at,address,pets_small,pets_large)
-         SELECT ?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?
-         WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE date IN (?,?,?) AND status IN ${ACTIVE})`,
-        id, date, early, guests, name, email, phone, note, amount, token, ipHash, now, expiresAt + 5 * 60000, address, petsSmall, petsLarge,
-        addDays(date, -1), date, addDays(date, 1),
-      );
-    } catch (_) { /* 一意制約に当たった場合は下で未登録として扱う */ }
-    if (!this.get(id)) return json({ ok: false, error: "unavailable", message: "申し訳ありません。たった今ほかの方の予約が入りました。別の日をお選びください。" }, 409);
+    // 重なる予約がないときだけ登録する。ここから登録までの間に待ち（await）はないので、同時に届いた予約と入れ違いにならない。
+    // 念のため、同じ日付の予約を2件入れられない制約（一意制約）にも守られている。
+    if (this.ownFree(stay ? "stay" : "dayuse", date, nights)) {
+      try {
+        this.sql.exec(
+          `INSERT INTO bookings (id,date,status,early_hours,guests,name,email,phone,note,amount,token,ip_hash,created_at,expires_at,address,pets_small,pets_large,kind,nights)
+           VALUES (?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          id, date, early, guests, name, email, phone, note, amount, token, ipHash, now, expiresAt + 5 * 60000, address, petsSmall, petsLarge, stay ? "stay" : "dayuse", nights,
+        );
+      } catch (_) { /* 一意制約に当たった場合は下で未登録として扱う */ }
+    }
+    if (!this.get(id)) return json({ ok: false, error: "unavailable", message: stay ? "申し訳ありません。たった今ほかの方の予約が入りました。別の日程をお選びください。" : "申し訳ありません。たった今ほかの方の予約が入りました。別の日をお選びください。" }, 409);
 
     const startHour = c.START_HOUR - early;
     const q = `b=${id}&k=${token}`;
@@ -701,7 +899,7 @@ export class BookingStore extends DurableObject {
       success_url: `${c.SITE_ORIGIN}/dayuse/api/return?${q}`,
       cancel_url: `${c.SITE_ORIGIN}/dayuse/api/cancel?${q}`,
       expire: fincodeDateTime(expiresAt),
-      shop_service_name: "KOMA HOUSE 日帰り予約",
+      shop_service_name: stay ? "KOMA HOUSE 宿泊予約" : "KOMA HOUSE 日帰り予約",
       receiver_mail: email,
       mail_customer_name: name,
       guide_mail_send_flag: "0",
@@ -710,13 +908,13 @@ export class BookingStore extends DurableObject {
         pay_type: c.PAY_TYPES,
         amount: String(amount),
         order_id: id,
-        client_field_1: `日帰り ${date} ${startHour}:00-${c.END_HOUR}:00`,
+        client_field_1: stay ? `宿泊 ${date} から${nights}泊` : `日帰り ${date} ${startHour}:00-${c.END_HOUR}:00`,
         client_field_2: `${name} / ${guests}名${petsSmall + petsLarge ? ` / 犬${petsSmall + petsLarge}頭` : ""}`.slice(0, 100),
         client_field_3: phone,
       },
     };
     if (c.PAY_TYPES.includes("Card")) req.card = { job_code: "CAPTURE", tds_type: "2", tds2_type: "2" };
-    if (c.PAY_TYPES.includes("Paypay")) req.paypay = { job_code: "CAPTURE", order_description: `KOMA HOUSE 日帰り ${date}` };
+    if (c.PAY_TYPES.includes("Paypay")) req.paypay = { job_code: "CAPTURE", order_description: `KOMA HOUSE ${stay ? "宿泊" : "日帰り"} ${date}` };
 
     let r;
     try { r = await this.fincode("POST", "/v1/sessions", req); } catch (err) { r = { ok: false, status: 0, data: null }; console.error("fincode session error", err); }
@@ -741,8 +939,9 @@ export class BookingStore extends DurableObject {
     if (!b) return redirect("/dayuse/");
     const st = await this.reconcile(b);
     const q = `b=${b.id}&k=${b.token}`;
-    if (st === "confirmed") return redirect(`/dayuse/thanks/?${q}`);
-    return redirect(`/dayuse/?pay=${st === "paid_conflict" ? "conflict" : "pending"}&${q}`);
+    const base = b.kind === "stay" ? "/stay/" : "/dayuse/";
+    if (st === "confirmed") return redirect(`${base}thanks/?${q}`);
+    return redirect(`${base}?pay=${st === "paid_conflict" ? "conflict" : "pending"}&${q}`);
   }
 
   async handleCancel(url) {
@@ -750,9 +949,10 @@ export class BookingStore extends DurableObject {
     if (!b) return redirect("/dayuse/");
     const st = await this.reconcile(b);
     const q = `b=${b.id}&k=${b.token}`;
-    if (st === "confirmed") return redirect(`/dayuse/thanks/?${q}`);
+    const base = b.kind === "stay" ? "/stay/" : "/dayuse/";
+    if (st === "confirmed") return redirect(`${base}thanks/?${q}`);
     if (st === "pending") this.sql.exec("UPDATE bookings SET status='released' WHERE id=? AND status='pending'", b.id);
-    return redirect("/dayuse/?pay=canceled");
+    return redirect(`${base}?pay=canceled`);
   }
 
   async handleBooking(url) {
@@ -764,12 +964,23 @@ export class BookingStore extends DurableObject {
       ok: true,
       booking: {
         id: b.id, status: st, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR,
+        kind: b.kind, nights: b.nights, ...this.whenLabels(b),
         earlyHours: b.early_hours, guests: b.guests, name: b.name, email: b.email, amount: b.amount,
         pets: this.petsLabel(b).replace("ペットなし", "なし"), rosterDone: Boolean(b.roster_done_at),
         resumeUrl: st === "pending" && b.expires_at > Date.now() ? b.link_url : null,
       },
       config: this.publicConfig(),
     });
+  }
+
+  // 画面に出す「日付」と「時間」の文言（日帰り・宿泊で言い方が違う）
+  whenLabels(b) {
+    const c = this.cfg;
+    if (b.kind === "stay") {
+      const out = addDays(b.date, b.nights);
+      return { dateText: `${this.dateJa(b.date)}〜${+out.slice(5, 7)}月${+out.slice(8, 10)}日（${"日月火水木金土"[dowOf(out)]}）・${b.nights}泊`, timeText: `チェックイン ${c.STAY_CHECKIN_HOUR}:00〜／チェックアウト 〜${c.STAY_CHECKOUT_HOUR}:00` };
+    }
+    return { dateText: this.dateJa(b.date), timeText: `${c.START_HOUR - b.early_hours}:00〜${c.END_HOUR}:00` };
   }
 
   // ------------------------------------------------------------ 利用者名簿
@@ -784,13 +995,14 @@ export class BookingStore extends DurableObject {
     const st = await this.reconcile(b);
     if (st !== "confirmed") return json({ ok: false, error: "not_confirmed", message: "このご予約は確定していないか、キャンセルされています。" }, 409);
     const c = this.cfg;
-    const editable = b.date >= todayJst();
+    const maxGuests = b.kind === "stay" ? c.STAY_MAX_GUESTS : c.MAX_GUESTS;
+    const editable = (b.kind === "stay" ? addDays(b.date, b.nights) : b.date) >= todayJst(); // 宿泊はチェックアウト日まで修正できる
     if (request.method === "GET") {
       return json({
-        ok: true, editable, notice: BookingStore.ROSTER_NOTICE,
-        booking: { id: b.id, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR, guests: b.guests, name: b.name, address: b.address || "", phone: b.phone || "" },
+        ok: true, editable, notice: this.rosterNotice(b),
+        booking: { id: b.id, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR, kind: b.kind, nights: b.nights, ...this.whenLabels(b), guests: b.guests, name: b.name, address: b.address || "", phone: b.phone || "" },
         guests: this.rosterOf(b.id).map((g) => ({ name: g.name, address: g.address, phone: g.phone })),
-        done: Boolean(this.get(b.id).roster_done_at), maxGuests: c.MAX_GUESTS,
+        done: Boolean(this.get(b.id).roster_done_at), maxGuests,
       });
     }
     if (request.method !== "POST") return json({ ok: false, error: "not_found" }, 404);
@@ -798,7 +1010,7 @@ export class BookingStore extends DurableObject {
     let body;
     try { body = await request.json(); } catch (_) { return json({ ok: false, error: "bad_request", message: "入力内容を確認してください。" }, 400); }
     const list = Array.isArray(body.guests) ? body.guests : [];
-    if (list.length < 1 || list.length > c.MAX_GUESTS) return json({ ok: false, error: "validation", message: `ご利用者は1〜${c.MAX_GUESTS}名で入力してください。` }, 400);
+    if (list.length < 1 || list.length > maxGuests) return json({ ok: false, error: "validation", message: `ご利用者は1〜${maxGuests}名で入力してください。` }, 400);
     const rows = [], errors = {};
     list.forEach((g, i) => {
       const name = String((g && g.name) || "").replace(/\s+/g, " ").trim();
@@ -823,19 +1035,20 @@ export class BookingStore extends DurableObject {
   }
 
   // ------------------------------------------------------------ AirHost 取り込み用 iCal
-  // 確定した日帰り予約の「前夜」と「当夜」を塞ぐ（個人情報は含めない）
+  // 確定した日帰り予約は「前夜」と「当夜」を、確定した宿泊予約はその泊を塞ぐ（個人情報は含めない）
   handleIcal() {
-    const rows = this.sql.exec("SELECT id,date,confirmed_at,created_at FROM bookings WHERE status='confirmed' AND date >= ? ORDER BY date", addDays(todayJst(), -2)).toArray();
+    const rows = this.sql.exec("SELECT id,date,kind,nights,confirmed_at,created_at FROM bookings WHERE status='confirmed' AND date >= ? ORDER BY date", addDays(todayJst(), -10)).toArray();
     const stamp = (ms) => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
-    const out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KOMA HOUSE//Day Use//JA", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:KOMA HOUSE 日帰り予約"];
+    const out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KOMA HOUSE//Day Use//JA", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:KOMA HOUSE 自社サイト予約"];
     for (const r of rows) {
+      const stay = r.kind === "stay";
       out.push(
         "BEGIN:VEVENT",
         `UID:${r.id}@dayuse.koma-house.com`,
         `DTSTAMP:${stamp(r.confirmed_at || r.created_at)}`,
-        `DTSTART;VALUE=DATE:${addDays(r.date, -1).replace(/-/g, "")}`,
-        `DTEND;VALUE=DATE:${addDays(r.date, 1).replace(/-/g, "")}`,
-        `SUMMARY:KOMA HOUSE 日帰り予約 ${r.date.slice(5).replace("-", "/")}`,
+        `DTSTART;VALUE=DATE:${(stay ? r.date : addDays(r.date, -1)).replace(/-/g, "")}`,
+        `DTEND;VALUE=DATE:${addDays(r.date, stay ? r.nights : 1).replace(/-/g, "")}`,
+        `SUMMARY:KOMA HOUSE ${stay ? `宿泊予約（自社サイト）${r.nights}泊` : "日帰り予約"} ${r.date.slice(5).replace("-", "/")}`,
         "STATUS:CONFIRMED",
         "TRANSP:OPAQUE",
         "END:VEVENT",
@@ -852,18 +1065,21 @@ export class BookingStore extends DurableObject {
     if (!safeEqual(url.searchParams.get("k") || "", this.lockFeedKey())) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
     const c = this.cfg;
     const rows = this.sql.exec(
-      "SELECT id,date,status,early_hours,guests,name,email,created_at,confirmed_at,canceled_at FROM bookings WHERE status IN ('confirmed','canceled') AND confirmed_at IS NOT NULL AND email IS NOT NULL AND email != '' AND date >= ? ORDER BY date",
-      addDays(todayJst(), -2),
+      "SELECT id,date,kind,nights,status,early_hours,guests,name,email,created_at,confirmed_at,canceled_at FROM bookings WHERE status IN ('confirmed','canceled') AND confirmed_at IS NOT NULL AND email IS NOT NULL AND email != '' AND date >= ? ORDER BY date",
+      addDays(todayJst(), -10),
     ).toArray();
     const stamp = (ms) => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
     const text = (v) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").trim();
     const param = (v) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f"]+/g, " ").trim();
     const at = (ymd, minutes) => stamp(toUtcMs(ymd) - JST + minutes * 60000); // 日本時間の「日付＋分」をUTC表記に
-    const out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KOMA HOUSE//Day Use Lock//JA", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:KOMA HOUSE 日帰り（暗証番号）", "X-WR-TIMEZONE:Asia/Tokyo"];
+    const out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KOMA HOUSE//Day Use Lock//JA", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:KOMA HOUSE 自社サイト予約（暗証番号）", "X-WR-TIMEZONE:Asia/Tokyo"];
     for (const r of rows) {
       const canceled = r.status === "canceled";
-      const startMin = (c.START_HOUR - (r.early_hours || 0)) * 60 - c.LOCK_LEAD_MIN;
-      const endMin = c.END_HOUR * 60 + c.LOCK_TRAIL_MIN;
+      // 日帰り: 利用開始の30分前〜終了の30分後。宿泊: チェックインの30分前〜チェックアウトの30分後。
+      const stay = r.kind === "stay";
+      const startMin = (stay ? c.STAY_CHECKIN_HOUR : c.START_HOUR - (r.early_hours || 0)) * 60 - c.LOCK_LEAD_MIN;
+      const endMin = (stay ? c.STAY_CHECKOUT_HOUR : c.END_HOUR) * 60 + c.LOCK_TRAIL_MIN;
+      const endDate = stay ? addDays(r.date, r.nights) : r.date;
       out.push(
         "BEGIN:VEVENT",
         `UID:${r.id}@lock.dayuse.koma-house.com`,
@@ -871,9 +1087,9 @@ export class BookingStore extends DurableObject {
         `LAST-MODIFIED:${stamp((canceled && r.canceled_at) || r.confirmed_at || r.created_at)}`,
         `SEQUENCE:${canceled ? 1 : 0}`,
         `DTSTART:${at(r.date, startMin)}`,
-        `DTEND:${at(r.date, endMin)}`,
-        `SUMMARY:${text(`KOMA HOUSE 日帰り ${r.name || ""}`)}`,
-        `DESCRIPTION:${text(`予約番号 ${r.id} / ${r.guests || "-"}名`)}`,
+        `DTEND:${at(endDate, endMin)}`,
+        `SUMMARY:${text(`KOMA HOUSE ${stay ? "宿泊" : "日帰り"} ${r.name || ""}`)}`,
+        `DESCRIPTION:${text(`予約番号 ${r.id} / ${r.guests || "-"}名${stay ? ` / ${r.nights}泊` : ""}`)}`,
         `ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN="${param(r.name || r.email)}":mailto:${param(r.email).replace(/\s+/g, "")}`,
         `STATUS:${canceled ? "CANCELLED" : "CONFIRMED"}`,
         "TRANSP:OPAQUE",
@@ -891,10 +1107,10 @@ export class BookingStore extends DurableObject {
     if (path === "/admin/bookings" && request.method === "GET") {
       await this.sweep(true);
       await this.ensureMailScheduled();
-      const rows = this.sql.exec("SELECT id,date,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
+      const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
       let airhost = null;
       try { airhost = this.env.AIRHOST_ICAL_URL ? (await this.airhostEvents({ maxAgeMs: 60000 })).filter((e) => e.end >= todayJst()).length : null; } catch (_) { airhost = "error"; }
-      return json({ ok: true, bookings: rows, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN } });
+      return json({ ok: true, bookings: rows, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
     }
     if (path === "/admin/roster" && request.method === "GET") {
       const b = this.get(new URL(request.url).searchParams.get("id") || "");
@@ -907,9 +1123,9 @@ export class BookingStore extends DurableObject {
       // 数字だけの電話番号は、表計算ソフトで先頭の0が消えないよう区切りを入れる（11桁は 3-4-4）
       const tel = (v) => { const t = String(v || ""); if (/^0\d{10}$/.test(t)) return `${t.slice(0, 3)}-${t.slice(3, 7)}-${t.slice(7)}`; return /^0\d+$/.test(t) ? `'${t}` : t; };
       const when = (ms) => (ms ? new Date(ms + JST).toISOString().slice(0, 16).replace("T", " ") : "");
-      const out = [["利用日", "予約番号", "予約の状態", "予約者", "番号", "氏名", "住所", "電話番号", "入力日時"].map(cell).join(",")];
-      const rows = this.sql.exec("SELECT b.date,b.id,b.status,b.name AS booker,g.idx,g.name,g.address,g.phone,g.updated_at FROM guests g JOIN bookings b ON b.id=g.booking_id ORDER BY b.date DESC, b.id, g.idx").toArray();
-      for (const r of rows) out.push([r.date, r.id, r.status === "confirmed" ? "確定" : r.status === "canceled" ? "キャンセル" : r.status, r.booker, r.idx, r.name, r.address, tel(r.phone), when(r.updated_at)].map(cell).join(","));
+      const out = [["利用日", "種別", "予約番号", "予約の状態", "予約者", "番号", "氏名", "住所", "電話番号", "入力日時"].map(cell).join(",")];
+      const rows = this.sql.exec("SELECT b.date,b.kind,b.nights,b.id,b.status,b.name AS booker,g.idx,g.name,g.address,g.phone,g.updated_at FROM guests g JOIN bookings b ON b.id=g.booking_id ORDER BY b.date DESC, b.id, g.idx").toArray();
+      for (const r of rows) out.push([r.date, r.kind === "stay" ? `宿泊（${r.nights}泊）` : "日帰り", r.id, r.status === "confirmed" ? "確定" : r.status === "canceled" ? "キャンセル" : r.status, r.booker, r.idx, r.name, r.address, tel(r.phone), when(r.updated_at)].map(cell).join(","));
       return new Response("\ufeff" + out.join("\r\n") + "\r\n", { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="koma-dayuse-roster-${todayJst()}.csv"`, "cache-control": "no-store" } });
     }
     if (request.method === "POST") {

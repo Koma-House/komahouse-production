@@ -1,12 +1,25 @@
-// 宿泊予約ページ（/stay/）。空き状況カレンダーで日程を選び、その日程の予約画面（AirHost）へ進む。
-// 予約・決済そのものは AirHost で行うため、このページでは個人情報を扱わない。
-type Night = { date: string; dow: number; holiday: boolean; status: "open" | "full" | "closed" | "upcoming" };
+// 宿泊予約ページ（/stay/）。人数と日程を選ぶと料金を計算し、予約者情報を入力して決済（fincode）へ進む。
+// 料金はここでも計算して表示するが、決済する金額はサーバー（worker/index.js の stayQuote）が計算したものを使う。
+type Night = { date: string; dow: number; holiday: boolean; peak: boolean; seasonRate: number; status: "open" | "full" | "closed" | "upcoming" };
+type StayConfig = {
+  checkinHour: number;
+  checkoutHour: number;
+  maxGuests: number;
+  maxNights: number;
+  tiers: [number, number][];
+  peakRate: number;
+  peakRateLarge: number;
+  earlyDays: number;
+  earlyRate: number;
+  longOff: number;
+  windowDays: number;
+};
+type Config = { mode: "test" | "live"; petFee: number; petFeeLarge: number; stay: StayConfig };
+type Line = { date: string; price: number; tags: string[] };
 
-const API = "/dayuse/api/stay";
+const API = "/dayuse/api";
 const DOW = ["日", "月", "火", "水", "木", "金", "土"];
-const MAX_NIGHTS = 14;
-const WEEKDAY_PLAN_LAST = "2027-03-31"; // Weekday プランの対象期間（この日の宿泊まで）
-const LAST_MINUTE_DAYS = 14; // 少人数直前割引プランは、宿泊日の14日前から
+const yen = (n: number) => `${n.toLocaleString("ja-JP")}円`;
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T | null;
 
 const toMs = (ymd: string) => Date.UTC(+ymd.slice(0, 4), +ymd.slice(5, 7) - 1, +ymd.slice(8, 10));
@@ -22,39 +35,114 @@ export async function stay_init() {
   const calendar = $("st-calendar");
   const booking = $("st-booking");
   const loading = $("st-loading");
-  if (!page || !calendar || !booking || !loading) return;
-  const engine = page.dataset.engine || "https://komahouse.airhost.co/ja";
+  const form = $<HTMLFormElement>("st-form");
+  if (!page || !calendar || !booking || !loading || !form) return;
+  const engine = page.dataset.engine || "";
 
+  const params = new URLSearchParams(location.search);
+  const contact = `ご予約・お問い合わせは <a href="mailto:info@koma-house.com">info@koma-house.com</a> までご連絡ください。`;
   const message = $("st-message")!;
   const showMessage = (html: string) => {
     message.innerHTML = html;
     message.classList.remove("js--none");
   };
+  // オンライン予約を出せないときの案内（切り替えが済むまでは、これまでの予約画面へ案内する）
+  const closed = (lead: string) => {
+    loading.classList.add("js--none");
+    showMessage(`${lead}${engine ? `<br /><a class="mainButton --bg_black --border_black duForm_submit" href="${engine}" target="_blank" rel="noopener noreferrer">予約画面を開く</a>` : `<br />${contact}`}`);
+  };
+
+  // 決済画面から戻ってきたときの案内
+  const pay = params.get("pay");
+  if (pay === "canceled") {
+    showMessage("お支払いを中止しました。ご予約は確定していません。もう一度お手続きいただく場合は、下のカレンダーから日程をお選びください。");
+  } else if (pay === "conflict") {
+    showMessage(`お支払いは完了しましたが、ご予約の確定ができませんでした。担当者よりご連絡いたします。お急ぎの場合は <a href="mailto:info@koma-house.com">info@koma-house.com</a> までご連絡ください。`);
+  } else if (pay === "pending" && params.get("b") && params.get("k")) {
+    try {
+      const r = await fetch(`${API}/booking?b=${encodeURIComponent(params.get("b")!)}&k=${encodeURIComponent(params.get("k")!)}`);
+      const data = await r.json();
+      if (data.ok && data.booking.status === "confirmed") {
+        location.replace(`/stay/thanks/?b=${data.booking.id}&k=${params.get("k")}`);
+        return;
+      }
+      const resume = data.ok && data.booking.resumeUrl ? `<br /><a href="${data.booking.resumeUrl}">お支払いを続ける</a>` : "";
+      showMessage(`お支払いの完了を確認できませんでした。ご予約はまだ確定していません。${resume}`);
+    } catch {
+      showMessage("お支払いの完了を確認できませんでした。ご予約はまだ確定していません。");
+    }
+  }
 
   let nights: Night[] = [];
   let today = "";
+  let config: Config;
+  let bookable = false;
   try {
-    const res = await fetch(API, { headers: { accept: "application/json" } });
+    const res = await fetch(`${API}/stay`, { headers: { accept: "application/json" } });
     const data = await res.json();
     if (!data.ok || !data.ready || !data.nights.length) throw new Error("not ready");
     nights = data.nights;
     today = data.today;
+    config = data.config;
+    bookable = Boolean(data.bookable);
   } catch {
-    // 空き状況が取れないときも、予約そのものは止めない
-    loading.classList.add("js--none");
-    showMessage(`ただいま、空き状況を表示できません。お手数ですが、予約画面で日程をお選びください。<br /><a class="mainButton --bg_black --border_black duForm_submit" href="${engine}" target="_blank" rel="noopener noreferrer">予約画面を開く</a>`);
+    closed("ただいま、空き状況を表示できません。");
+    return;
+  }
+  // 決済の設定が済んでいない間、またはテスト環境で動いている間は、確認用のURL（?preview）でだけ予約画面を出す
+  if (!bookable || (config.mode === "test" && !params.has("preview"))) {
+    closed("このページからのオンライン予約は、ただいま準備中です。");
     return;
   }
   loading.classList.add("js--none");
+  if (config.mode === "test") showMessage("【確認用】テスト環境で表示しています。実際の決済は行われません。");
   booking.classList.remove("js--none");
+  const S = config.stay;
 
   const byDate = new Map(nights.map((n) => [n.date, n]));
   const isOpen = (ymd: string) => byDate.get(ymd)?.status === "open";
-  // チェックイン日 from から to までの各夜がすべて空いているか
   const rangeOpen = (from: string, to: string) => {
     for (let d = from; d < to; d = addDays(d, 1)) if (!isOpen(d)) return false;
     return true;
   };
+
+  // ---- 人数
+  const guestsSel = $<HTMLSelectElement>("st-guests")!;
+  for (let g = 1; g <= S.maxGuests; g++) guestsSel.add(new Option(`${g}名`, String(g), g === 2, g === 2));
+  const guests = () => Number(guestsSel.value);
+
+  // ---- 料金（サーバーの stayQuote と同じ計算）
+  const baseFor = (g: number) => (S.tiers.find(([max]) => g <= max) ?? S.tiers[S.tiers.length - 1])[1];
+  const isEarly = (checkIn: string, g: number) => g <= 3 && diffDays(today, checkIn) > S.earlyDays;
+  function quote(checkIn: string, count: number, g: number): Line[] {
+    const early = isEarly(checkIn, g);
+    const lines: Line[] = [];
+    for (let i = 0; i < count; i++) {
+      const date = addDays(checkIn, i);
+      const n = byDate.get(date);
+      const tags: string[] = [];
+      let p = baseFor(g);
+      if (n?.peak) {
+        const rate = g >= 5 ? S.peakRateLarge : S.peakRate;
+        p = (p * (100 + rate)) / 100;
+        tags.push(`金・土・祝前日 +${rate}%`);
+      }
+      if (n?.seasonRate) {
+        p = (p * (100 + n.seasonRate)) / 100;
+        tags.push(`ハイシーズン +${n.seasonRate}%`);
+      }
+      if (early) {
+        p = (p * (100 + S.earlyRate)) / 100;
+        tags.push(`${S.earlyDays + 1}日以上前のご予約 +${S.earlyRate}%`);
+      }
+      if (i >= 1) {
+        p = (p * (100 - S.longOff)) / 100;
+        tags.push(`連泊 ${S.longOff}%オフ`);
+      }
+      lines.push({ date, price: Math.round(p), tags });
+    }
+    return lines;
+  }
 
   let checkIn: string | null = null;
   let checkOut: string | null = null;
@@ -68,11 +156,12 @@ export async function stay_init() {
 
   // チェックイン日だけ選んだ状態で、チェックアウト日として選べる日か
   const canCheckOut = (ymd: string) =>
-    !!checkIn && !checkOut && ymd > checkIn && diffDays(checkIn, ymd) <= MAX_NIGHTS && rangeOpen(checkIn, ymd);
+    !!checkIn && !checkOut && ymd > checkIn && diffDays(checkIn, ymd) <= S.maxNights && rangeOpen(checkIn, ymd);
 
   function renderMonth() {
     const ym = months[monthIndex];
     const [y, mo] = ym.split("-").map(Number);
+    const g = guests();
     monthLabel.textContent = `${y}年${mo}月`;
     prevBtn.disabled = monthIndex === 0;
     nextBtn.disabled = monthIndex === months.length - 1;
@@ -80,7 +169,7 @@ export async function stay_init() {
     const blank = (cls: string, text = "") => {
       const el = document.createElement("span");
       el.className = `duCal_cell ${cls}`;
-      if (text) el.innerHTML = `<span class="duCal_date">${text}</span><span class="duCal_mark">&nbsp;</span>`;
+      if (text) el.innerHTML = `<span class="duCal_date">${text}</span><span class="duCal_mark">&nbsp;</span><span class="duCal_price">&nbsp;</span>`;
       calendar!.appendChild(el);
     };
     const lead = (new Date(Date.UTC(y, mo - 1, 1)).getUTCDay() + 6) % 7;
@@ -102,10 +191,12 @@ export async function stay_init() {
       cell.className = `duCal_cell --${night.status}${holidayColor ? " --holiday" : ""}${isIn || isOut ? " --selected" : ""}${inRange ? " --inrange" : ""}${asOut && !open ? " --outonly" : ""}`;
       cell.disabled = !(open || asOut);
       // 満室の日でもチェックアウト日として選べるときは、×ではなく「OUT」と表示する
-      const mark = isIn ? "IN" : isOut || (asOut && !open) ? "OUT" : open ? "○" : upcoming ? "－" : "×";
-      const state = isIn ? "チェックイン日" : isOut ? "チェックアウト日" : open ? "ご宿泊いただけます" : asOut ? "チェックアウト日として選べます" : upcoming ? "受付前" : "ご宿泊いただけません";
+      const textMark = isIn || isOut || (asOut && !open);
+      const mark = isIn ? "IN" : textMark ? "OUT" : open ? "○" : upcoming ? "－" : "×";
+      const price = open ? quote(night.date, 1, g)[0].price : 0;
+      const state = isIn ? "チェックイン日" : isOut ? "チェックアウト日" : open ? `ご宿泊いただけます ${yen(price)}` : asOut ? "チェックアウト日として選べます" : upcoming ? "受付前" : "ご宿泊いただけません";
       cell.setAttribute("aria-label", `${label(night.date)} ${state}`);
-      cell.innerHTML = `<span class="duCal_date">${m}/${d}</span><span class="duCal_mark${isIn || isOut || (asOut && !open) ? " --text" : ""}">${mark}</span>`;
+      cell.innerHTML = `<span class="duCal_date">${m}/${d}</span><span class="duCal_mark${textMark ? " --text" : ""}">${mark}</span><span class="duCal_price">${open ? yen(price) : upcoming ? "受付前" : "&nbsp;"}</span>`;
       cell.addEventListener("click", () => pick(night.date));
       calendar!.appendChild(cell);
     });
@@ -114,65 +205,67 @@ export async function stay_init() {
   const hint = $("st-hint")!;
   const dates = $("st-dates")!;
   const actions = $("st-actions")!;
-  const note = $("st-note")!;
   const outIn = $("st-in")!;
   const outOut = $("st-out")!;
   const outNights = $("st-nights")!;
-  const ctaText = $("st-cta-text")!;
-  const ctaButton = $<HTMLAnchorElement>("st-cta-button")!;
-  const goLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>("#st-actions .stGo"));
+  const guestsLabel = $("st-guests-label")!;
+  const total = $("st-total")!;
+  const breakdown = $("st-breakdown")!;
+  const submit = $<HTMLButtonElement>("st-submit")!;
+  const petsSmall = $<HTMLSelectElement>("st-pets-small")!;
+  const petsLarge = $<HTMLSelectElement>("st-pets-large")!;
+  const petAgreeWrap = $("st-agree-pet-wrap")!;
+  const petAgree = $<HTMLInputElement>("st-agree-pet")!;
+  let amount = 0;
 
-  function updatePlans() {
-    document.querySelectorAll<HTMLElement>(".stPlan").forEach((card) => {
-      const off = card.querySelector<HTMLElement>("[data-off]")!;
-      let reason = "";
-      if (checkIn && checkOut) {
-        if (card.dataset.rule === "weekday") {
-          let ok = true;
-          for (let d = checkIn; d < checkOut; d = addDays(d, 1)) {
-            const dow = new Date(toMs(d)).getUTCDay();
-            const next = byDate.get(addDays(d, 1));
-            if (dow === 5 || dow === 6 || d > WEEKDAY_PLAN_LAST || next?.holiday) ok = false;
-          }
-          if (!ok) reason = "この日程は対象外です（日曜〜木曜のご宿泊・祝前日を除く・2027年3月31日まで）。";
-        } else if (card.dataset.rule === "last") {
-          if (diffDays(today, checkIn) > LAST_MINUTE_DAYS) reason = `この日程は、${label(addDays(checkIn, -LAST_MINUTE_DAYS))}からご予約いただけます。`;
-        }
+  function updateTotal() {
+    const ps = Number(petsSmall.value), pl = Number(petsLarge.value);
+    const hasPets = ps + pl > 0;
+    petAgreeWrap.classList.toggle("js--none", !hasPets);
+    if (!hasPets) petAgree.checked = false;
+    if (!checkIn || !checkOut) return;
+    const g = guests();
+    const count = diffDays(checkIn, checkOut);
+    const lines = quote(checkIn, count, g);
+    const petFee = (ps * config.petFee + pl * config.petFeeLarge) * count;
+    amount = lines.reduce((sum, l) => sum + l.price, 0) + petFee;
+    guestsLabel.textContent = `${g}名`;
+    total.textContent = yen(amount);
+    breakdown.textContent = "";
+    const add = (left: string, right: string, sub = "") => {
+      const li = document.createElement("li");
+      const a = document.createElement("span");
+      a.textContent = left;
+      if (sub) {
+        const s = document.createElement("small");
+        s.textContent = sub;
+        a.appendChild(s);
       }
-      card.classList.toggle("--off", !!reason);
-      off.textContent = reason;
-      off.classList.toggle("js--none", !reason);
-    });
+      const b = document.createElement("span");
+      b.textContent = right;
+      li.append(a, b);
+      breakdown.appendChild(li);
+    };
+    lines.forEach((l, i) => add(`${i + 1}泊目　${label(l.date)}`, yen(l.price), l.tags.join("／")));
+    if (petFee) add(`ペット同伴　${ps + pl}頭 × ${count}泊`, yen(petFee));
   }
 
   function update() {
     const done = !!checkIn && !!checkOut;
-    hint.textContent = !checkIn ? "チェックイン日をお選びください。" : !checkOut ? `チェックイン：${label(checkIn)}　つづけて、チェックアウト日をお選びください。` : "";
+    hint.textContent = !checkIn ? "チェックイン日をお選びください。" : !checkOut ? `チェックイン：${label(checkIn)}　つづけて、チェックアウト日をお選びください（最大${S.maxNights}泊）。` : "";
     hint.classList.toggle("js--none", done);
     dates.classList.toggle("js--none", !done);
     actions.classList.toggle("js--none", !done);
-    note.classList.toggle("js--none", !done);
     if (done) {
-      const n = diffDays(checkIn!, checkOut!);
-      const url = `${engine}?start_date=${checkIn}&end_date=${checkOut}`;
       outIn.textContent = label(checkIn!);
       outOut.textContent = label(checkOut!);
-      outNights.textContent = `${n}泊`;
-      goLinks.forEach((a) => { a.href = url; });
-      ctaText.textContent = `${label(checkIn!)}〜${label(checkOut!)}・${n}泊`;
-      ctaButton.textContent = "この日程で予約へ進む";
-      ctaButton.href = url;
-      ctaButton.target = "_blank";
-      ctaButton.rel = "noopener noreferrer";
-    } else {
-      ctaText.textContent = "日程を選ぶと、その日程の予約画面へ進めます。";
-      ctaButton.textContent = "日程を選ぶ";
-      ctaButton.href = "#dates";
-      ctaButton.removeAttribute("target");
-      ctaButton.removeAttribute("rel");
+      outNights.textContent = `${diffDays(checkIn!, checkOut!)}泊`;
     }
-    updatePlans();
+    const wasHidden = form!.classList.contains("js--none");
+    form!.classList.toggle("js--none", !done);
+    updateTotal();
     renderMonth();
+    if (done && wasHidden) $("st-summary")!.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function pick(ymd: string) {
@@ -195,6 +288,66 @@ export async function stay_init() {
     checkOut = null;
     update();
   });
+  guestsSel.addEventListener("change", () => { updateTotal(); renderMonth(); });
+  petsSmall.addEventListener("change", updateTotal);
+  petsLarge.addEventListener("change", updateTotal);
   update();
-  if (!firstOpen) showMessage(`ただいま、ご宿泊いただける日がありません。お問い合わせは <a href="mailto:info@koma-house.com">info@koma-house.com</a> までご連絡ください。`);
+  if (!firstOpen) showMessage(`ただいま、ご宿泊いただける日がありません。${contact}`);
+
+  function setErrors(errors: Record<string, string>) {
+    form!.querySelectorAll<HTMLElement>("[data-error]").forEach((el) => {
+      el.textContent = errors[el.dataset.error!] ?? "";
+    });
+  }
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!checkIn || !checkOut) return;
+    setErrors({});
+    const fd = new FormData(form);
+    const payload = {
+      kind: "stay",
+      date: checkIn,
+      nights: diffDays(checkIn, checkOut),
+      guests: guests(),
+      amount,
+      name: String(fd.get("name") ?? "").trim(),
+      email: String(fd.get("email") ?? "").trim(),
+      phone: String(fd.get("phone") ?? "").trim(),
+      address: String(fd.get("address") ?? "").trim(),
+      petsSmall: Number(fd.get("petsSmall")),
+      petsLarge: Number(fd.get("petsLarge")),
+      agreePet: petAgree.checked,
+      note: String(fd.get("note") ?? "").trim(),
+      agree: $<HTMLInputElement>("st-agree")!.checked,
+    };
+    submit.disabled = true;
+    const text = submit.textContent;
+    submit.textContent = "お手続き中です…";
+    try {
+      const res = await fetch(`${API}/book`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+      const data = await res.json();
+      if (data.ok && data.redirect) {
+        location.href = data.redirect;
+        return;
+      }
+      setErrors({ ...(data.errors ?? {}), form: data.errors ? "入力内容をご確認ください。" : (data.message ?? "エラーが発生しました。時間をおいてお試しください。") });
+      if (data.error === "unavailable") {
+        // 埋まった日程を「満室」にして描き直す
+        for (let d = checkIn; d < checkOut; d = addDays(d, 1)) {
+          const n = byDate.get(d);
+          if (n) n.status = "full";
+        }
+        checkIn = null;
+        checkOut = null;
+        update();
+        message.scrollIntoView({ behavior: "smooth", block: "center" });
+        showMessage(data.message ?? "この日程は予約を受け付けられません。別の日程をお選びください。");
+      }
+    } catch {
+      setErrors({ form: "通信エラーが発生しました。時間をおいてお試しください。" });
+    }
+    submit.disabled = false;
+    submit.textContent = text;
+  });
 }

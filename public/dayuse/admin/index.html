@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="robots" content="noindex, nofollow" />
-<title>日帰り予約 管理 | KOMA HOUSE</title>
+<title>予約 管理 | KOMA HOUSE</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; padding: 24px 4vw 60px; background: #fef6f3; color: #333; font: 15px/1.7 "Hiragino Sans", "Yu Gothic", sans-serif; }
@@ -40,8 +40,8 @@
 </style>
 </head>
 <body>
-<h1>KOMA HOUSE 日帰り予約 管理</h1>
-<p class="muted">予約の一覧、キャンセル時の日付の解放、手動ブロック（電話予約・メンテナンスなど）ができます。</p>
+<h1>KOMA HOUSE 予約 管理（日帰り・宿泊）</h1>
+<p class="muted">日帰り・宿泊の予約の一覧、キャンセル時の日付の解放、手動ブロック（電話予約・メンテナンスなど）ができます。</p>
 
 <div id="login">
   <div class="row">
@@ -58,7 +58,7 @@
   <h2>予約一覧</h2>
   <div class="tablewrap">
     <table>
-      <thead><tr><th>利用日</th><th>状態</th><th>時間</th><th>お名前</th><th>人数</th><th>ペット</th><th>金額</th><th>連絡先・住所</th><th>名簿</th><th>自動メール</th><th>備考</th><th>予約番号</th><th></th></tr></thead>
+      <thead><tr><th>利用日</th><th>種別</th><th>状態</th><th>時間</th><th>お名前</th><th>人数</th><th>ペット</th><th>金額</th><th>連絡先・住所</th><th>名簿</th><th>自動メール</th><th>備考</th><th>予約番号</th><th></th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </div>
@@ -69,7 +69,7 @@
   </div>
 
   <h2>手動ブロック</h2>
-  <p class="muted">オンライン以外で受けた予約や、メンテナンスの日を塞ぎます（AirHost にも前夜・当夜のブロックとして連携されます）。</p>
+  <p class="muted">オンライン以外で受けた予約や、メンテナンスの日を塞ぎます（日帰り・宿泊の両方の予約を止めます。AirHost にも前夜・当夜のブロックとして連携されます）。</p>
   <div class="row">
     <input id="block-date" type="date" />
     <input id="block-note" type="text" placeholder="メモ（任意）" size="28" />
@@ -80,7 +80,7 @@
   <p><code id="ical-url"></code></p>
 
   <h2>RemoteLOCK に登録するカレンダーURL</h2>
-  <p class="muted">RemoteLOCK クラウドの「システム連携」→「iCalに接続する」で登録します。確定した予約ごとに、<span id="lock-window">当日 9:30〜22:30</span> だけ使える暗証番号が発行され、予約者にメールで届きます。このURLには予約者のお名前とメールアドレスが含まれるため、RemoteLOCK 以外には渡さないでください。</p>
+  <p class="muted">RemoteLOCK クラウドの「システム連携」→「iCalに接続する」で登録します。確定した予約ごとに、<span id="lock-window">当日 9:30〜22:30</span>だけ使える暗証番号が発行され、予約者にメールで届きます。このURLには予約者のお名前とメールアドレスが含まれるため、RemoteLOCK 以外には渡さないでください。</p>
   <p><code id="lock-url" style="word-break:break-all"></code></p>
 </div>
 
@@ -116,11 +116,14 @@
       if (d.lock) {
         $("lock-url").textContent = d.lock.feedUrl;
         var hm = function (m) { return Math.floor(m / 60) + ":" + ("0" + (m % 60)).slice(-2); };
-        $("lock-window").textContent = "当日 " + hm(600 - d.lock.leadMin) + "〜" + hm(1320 + d.lock.trailMin) + "（アーリーチェックインの場合は、その開始の " + d.lock.leadMin + " 分前から）";
+        $("lock-window").textContent = "当日 " + hm(600 - d.lock.leadMin) + "〜" + hm(1320 + d.lock.trailMin) + "（アーリーチェックインの場合は、その開始の " + d.lock.leadMin + " 分前から）。宿泊は、チェックイン日の " + hm(((d.stay && d.stay.checkinHour) || 14) * 60 - d.lock.leadMin) + " からチェックアウト日の " + hm(((d.stay && d.stay.checkoutHour) || 11) * 60 + d.lock.trailMin) + " まで";
       }
       var when = function (ms) { if (!ms) return ""; var t = new Date(ms + 9 * 3600000); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + " " + t.getUTCHours() + ":" + ("0" + t.getUTCMinutes()).slice(-2); };
       $("rows").innerHTML = d.bookings.map(function (b) {
         var start = 10 - (b.early_hours || 0);
+        var stay = b.kind === "stay";
+        var sc = d.stay || { checkinHour: 14, checkoutHour: 11 };
+        var outDate = stay ? new Date(Date.parse(b.date + "T00:00:00Z") + b.nights * 86400000).toISOString().slice(0, 10) : "";
         var isBooking = !!b.email;
         var confirmed = b.status === "confirmed" && isBooking;
         var pets = (b.pets_small || 0) + (b.pets_large || 0);
@@ -131,9 +134,9 @@
           "<div class='small'>前日案内: " + (b.remind_mail_at ? "<span class='ok'>送信済み</span> " + when(b.remind_mail_at) : "未送信") + "</div>" +
           (b.mail_error ? "<div class='small ng'>送信エラー（" + (b.mail_attempts || 0) + "回）: " + esc(b.mail_error) + "</div>" : "") +
           (confirmed ? "<div><button class='sub' data-resend='confirm' data-id='" + esc(b.id) + "'>予約完了を再送</button><button class='sub' data-resend='remind' data-id='" + esc(b.id) + "'>前日案内を送る</button></div>" : "");
-        return "<tr><td class='num'>" + esc(b.date) + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + start + ":00〜22:00</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td>" + petText + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone || "") + "<br>" + esc(b.email || "") + (b.address ? "<div class='small'>" + esc(b.address) + "</div>" : "") + "</td><td>" + roster + "</td><td>" + mail + "</td><td>" + esc(b.note || "") + "</td><td class='num small'>" + esc(b.id) + "</td><td>" +
+        return "<tr><td class='num'>" + esc(b.date) + (stay ? "<div class='small muted'>〜" + esc(outDate) + "</div>" : "") + "</td><td class='num'>" + (stay ? "宿泊<div class='small muted'>" + b.nights + "泊</div>" : isBooking ? "日帰り" : "ブロック") + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + (stay ? "IN " + sc.checkinHour + ":00<div class='small muted'>OUT " + sc.checkoutHour + ":00</div>" : start + ":00〜22:00") + "</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td>" + petText + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone || "") + "<br>" + esc(b.email || "") + (b.address ? "<div class='small'>" + esc(b.address) + "</div>" : "") + "</td><td>" + roster + "</td><td>" + mail + "</td><td>" + esc(b.note || "") + "</td><td class='num small'>" + esc(b.id) + "</td><td>" +
           (b.status === "confirmed" ? "<button class='sub' data-cancel='" + esc(b.id) + "' data-label='" + esc(b.date + " " + (b.name || "")) + "'>キャンセル</button>" : "") + "</td></tr>";
-      }).join("") || "<tr><td colspan='13' class='muted'>予約はまだありません。</td></tr>";
+      }).join("") || "<tr><td colspan='14' class='muted'>予約はまだありません。</td></tr>";
     }).catch(function () { $("msg").textContent = "通信エラーが発生しました。"; });
   }
 
@@ -151,7 +154,7 @@
         if (!d.ok) { $("msg").textContent = "名簿を読み込めませんでした。"; return; }
         var row = document.createElement("tr");
         row.className = "roster";
-        row.innerHTML = "<td colspan='13'><table><thead><tr><th>番号</th><th>氏名</th><th>住所</th><th>電話番号</th></tr></thead><tbody>" +
+        row.innerHTML = "<td colspan='14'><table><thead><tr><th>番号</th><th>氏名</th><th>住所</th><th>電話番号</th></tr></thead><tbody>" +
           d.guests.map(function (g) { return "<tr><td>" + g.idx + "</td><td>" + esc(g.name) + "</td><td>" + esc(g.address) + "</td><td>" + esc(g.phone) + "</td></tr>"; }).join("") + "</tbody></table></td>";
         tr.parentNode.insertBefore(row, tr.nextSibling);
       });
