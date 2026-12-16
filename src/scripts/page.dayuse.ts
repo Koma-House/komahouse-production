@@ -1,5 +1,5 @@
 // 日帰り予約ページ（/dayuse/）の空き状況カレンダーと予約フォーム
-type Day = { date: string; dow: number; holidayRate: boolean; price: number; status: "open" | "full" | "closed" };
+type Day = { date: string; dow: number; holidayRate: boolean; price: number; status: "open" | "full" | "closed" | "upcoming"; opensOn?: string };
 type Config = {
   startHour: number;
   endHour: number;
@@ -86,24 +86,61 @@ export async function dayuse_init() {
   }
   booking.classList.remove("js--none");
 
-  // ---- カレンダー（月曜はじまり）
-  const lead = (days[0].dow + 6) % 7;
-  for (let i = 0; i < lead; i++) calendar.appendChild(Object.assign(document.createElement("span"), { className: "duCal_cell --blank" }));
+  // ---- カレンダー（月ごとに表示・月曜はじまり）。今月から翌々月まで切り替えられる
   let selected: Day | null = null;
-  const buttons: HTMLButtonElement[] = [];
-  days.forEach((day) => {
-    const [, m, d] = day.date.split("-").map(Number);
-    const cell = document.createElement("button");
-    cell.type = "button";
-    cell.className = `duCal_cell --${day.status}${day.holidayRate ? " --holiday" : ""}`;
-    cell.disabled = day.status !== "open";
-    cell.dataset.date = day.date;
-    cell.setAttribute("aria-label", `${dateLabel(day)} ${day.status === "open" ? `予約できます ${yen(day.price)}` : "予約できません"}`);
-    cell.innerHTML = `<span class="duCal_date">${m}/${d}</span><span class="duCal_mark">${day.status === "open" ? "○" : "×"}</span><span class="duCal_price">${day.status === "open" ? `${day.price / 10000}万円` : "&nbsp;"}</span>`;
-    cell.addEventListener("click", () => select(day));
-    calendar.appendChild(cell);
-    buttons.push(cell);
-  });
+  let buttons: HTMLButtonElement[] = [];
+  const months = [...new Set(days.map((d) => d.date.slice(0, 7)))];
+  const firstOpen = days.find((d) => d.status === "open");
+  let monthIndex = Math.max(0, months.indexOf((firstOpen ?? days[0]).date.slice(0, 7)));
+  const monthLabel = $("du-cal-month")!;
+  const prevBtn = $<HTMLButtonElement>("du-cal-prev")!;
+  const nextBtn = $<HTMLButtonElement>("du-cal-next")!;
+
+  function renderMonth() {
+    const ym = months[monthIndex];
+    const [y, mo] = ym.split("-").map(Number);
+    monthLabel.textContent = `${y}年${mo}月`;
+    prevBtn.disabled = monthIndex === 0;
+    nextBtn.disabled = monthIndex === months.length - 1;
+    calendar!.textContent = "";
+    buttons = [];
+    const blank = (cls: string, text = "") => {
+      const el = document.createElement("span");
+      el.className = `duCal_cell ${cls}`;
+      if (text) el.innerHTML = `<span class="duCal_date">${text}</span><span class="duCal_mark">&nbsp;</span><span class="duCal_price">&nbsp;</span>`;
+      calendar!.appendChild(el);
+    };
+    const lead = (new Date(Date.UTC(y, mo - 1, 1)).getUTCDay() + 6) % 7;
+    for (let i = 0; i < lead; i++) blank("--blank");
+    const inMonth = days.filter((d) => d.date.startsWith(ym));
+    // 今月の、すでに過ぎた日は日付だけ薄く表示する
+    const firstDay = Number(inMonth[0].date.slice(8));
+    for (let d = 1; d < firstDay; d++) blank("--closed --past", `${mo}/${d}`);
+    inMonth.forEach((day) => {
+      const [, m, d] = day.date.split("-").map(Number);
+      const open = day.status === "open";
+      const upcoming = day.status === "upcoming";
+      const cell = document.createElement("button");
+      cell.type = "button";
+      cell.className = `duCal_cell --${day.status}${day.holidayRate ? " --holiday" : ""}${selected && selected.date === day.date ? " --selected" : ""}`;
+      cell.disabled = !open;
+      cell.dataset.date = day.date;
+      let opens = "";
+      if (upcoming && day.opensOn) {
+        const [, om, od] = day.opensOn.split("-").map(Number);
+        opens = `${om}月${od}日から受付`;
+      }
+      cell.setAttribute("aria-label", `${dateLabel(day)} ${open ? `予約できます ${yen(day.price)}` : upcoming ? `受付前 ${opens}` : "予約できません"}`);
+      if (opens) cell.title = opens;
+      cell.innerHTML = `<span class="duCal_date">${m}/${d}</span><span class="duCal_mark">${open ? "○" : upcoming ? "－" : "×"}</span><span class="duCal_price">${open ? `${day.price / 10000}万円` : upcoming ? "受付前" : "&nbsp;"}</span>`;
+      cell.addEventListener("click", () => select(day));
+      calendar!.appendChild(cell);
+      buttons.push(cell);
+    });
+  }
+  prevBtn.addEventListener("click", () => { if (monthIndex > 0) { monthIndex--; renderMonth(); } });
+  nextBtn.addEventListener("click", () => { if (monthIndex < months.length - 1) { monthIndex++; renderMonth(); } });
+  renderMonth();
   if (!days.some((d) => d.status === "open")) {
     showMessage(`ただいま、ご予約いただける日がありません。日帰りプランは、ご利用日の14日前から受付を開始します。`);
   }
@@ -187,13 +224,11 @@ export async function dayuse_init() {
       }
       setErrors({ ...(data.errors ?? {}), form: data.errors ? "入力内容をご確認ください。" : (data.message ?? "エラーが発生しました。時間をおいてお試しください。") });
       if (data.error === "unavailable") {
-        const b = buttons.find((x) => x.dataset.date === selected!.date);
-        if (b) {
-          b.disabled = true;
-          b.className = "duCal_cell --full";
-          b.querySelector(".duCal_mark")!.textContent = "×";
-          b.querySelector(".duCal_price")!.innerHTML = "&nbsp;";
-        }
+        // 埋まった日を「満室」にして描き直す
+        const taken = days.find((x) => x.date === selected!.date);
+        if (taken) taken.status = "full";
+        selected = null;
+        renderMonth();
       }
     } catch {
       setErrors({ form: "通信エラーが発生しました。時間をおいてお試しください。" });
