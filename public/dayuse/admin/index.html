@@ -67,6 +67,10 @@
 
   <h2>AirHost に登録するカレンダーURL</h2>
   <p><code id="ical-url"></code></p>
+
+  <h2>RemoteLOCK に登録するカレンダーURL</h2>
+  <p class="muted">RemoteLOCK クラウドの「システム連携」→「iCalに接続する」で登録します。確定した予約ごとに、<span id="lock-window">当日 9:30〜22:30</span> だけ使える暗証番号が発行され、予約者にメールで届きます。このURLには予約者のお名前とメールアドレスが含まれるため、RemoteLOCK 以外には渡さないでください。</p>
+  <p><code id="lock-url" style="word-break:break-all"></code></p>
 </div>
 
 <script>
@@ -97,6 +101,11 @@
         '<span class="chip' + (s.fincodeKey ? "" : " ng") + '">fincodeキー: ' + (s.fincodeKey ? "設定済み" : "未設定") + "</span>" +
         '<span class="chip' + (s.airhostEvents === null || s.airhostEvents === "error" ? " ng" : "") + '">AirHost連携: ' + (s.airhostEvents === null ? "未設定" : s.airhostEvents === "error" ? "取得エラー" : "取得OK（今後の予約・ブロック " + s.airhostEvents + " 件）") + "</span>" +
         '<span class="chip">通知: ' + (s.notify ? "設定済み" : "未設定") + "</span>";
+      if (d.lock) {
+        $("lock-url").textContent = d.lock.feedUrl;
+        var hm = function (m) { return Math.floor(m / 60) + ":" + ("0" + (m % 60)).slice(-2); };
+        $("lock-window").textContent = "当日 " + hm(600 - d.lock.leadMin) + "〜" + hm(1320 + d.lock.trailMin) + "（アーリーチェックインの場合は、その開始の " + d.lock.leadMin + " 分前から）";
+      }
       $("rows").innerHTML = d.bookings.map(function (b) {
         var start = 10 - (b.early_hours || 0);
         return "<tr><td class='num'>" + esc(b.date) + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + start + ":00〜22:00</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone) + "<br>" + esc(b.email) + "</td><td>" + esc(b.note) + "</td><td class='num'>" + esc(b.id) + "</td><td>" +

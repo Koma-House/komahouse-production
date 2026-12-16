@@ -8,6 +8,11 @@
 //   AIRHOST_ICAL_URL    AirHost の iCal エクスポートURL（宿泊予約の取り込み用）
 //   ADMIN_TOKEN         管理ページ /dayuse/admin/ 用の合言葉（任意）
 //   NOTIFY_WEBHOOK_URL  予約通知の送信先（Google Chat / Slack / Discord の Webhook URL、任意）
+//
+// RemoteLOCK（玄関の暗証番号）は、RemoteLOCK クラウドの「iCal連携」でつなぐ。
+//   /dayuse/api/lock.ics?k=<鍵> を RemoteLOCK に登録すると、確定した予約ごとに
+//   その時間だけ使える暗証番号が発行され、予約者にメールで届く。
+//   登録するURL（鍵つき）は管理ページ /dayuse/admin/ に表示される。
 import { DurableObject } from "cloudflare:workers";
 
 // ---------------------------------------------------------------- 設定
@@ -23,6 +28,8 @@ const DEFAULTS = {
   HOLD_MINUTES: 30, // 決済画面の有効時間（この間は日付を仮押さえ）
   REFUND_DAYS: 7,
   MAX_GUESTS: 30,
+  LOCK_LEAD_MIN: 30, // 暗証番号は利用開始の30分前から有効（10:00開始なら 9:30）
+  LOCK_TRAIL_MIN: 30, // 暗証番号は利用終了の30分後まで有効（22:00終了なら 22:30）
 };
 
 // 国民の祝日（振替休日を含む）。毎年末に翌々年分を追加する。
@@ -139,6 +146,20 @@ const safeEqual = (a, b) => {
   for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return r === 0;
 };
+// iCal の1行は75オクテットまで。長い行は「改行＋空白」で折り返す（日本語の途中で切らない）。
+const foldLine = (line) => {
+  const enc = new TextEncoder();
+  if (enc.encode(line).length <= 75) return line;
+  const parts = [];
+  let cur = "", size = 0;
+  for (const ch of line) {
+    const n = enc.encode(ch).length;
+    if (size + n > (parts.length ? 74 : 75)) { parts.push(cur); cur = ""; size = 0; }
+    cur += ch; size += n;
+  }
+  parts.push(cur);
+  return parts.join("\r\n ");
+};
 async function sha256Hex(s) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -170,6 +191,16 @@ export class BookingStore extends DurableObject {
       canceled_at INTEGER
     )`);
     this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_active_date ON bookings(date) WHERE status IN ${ACTIVE}`);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  }
+
+  // RemoteLOCK 用フィードの鍵（URLに付ける合言葉）。初回に自動で作り、以後は同じものを使う。
+  lockFeedKey() {
+    const row = this.sql.exec("SELECT value FROM meta WHERE key='lock_feed_key'").toArray()[0];
+    if (row) return row.value;
+    const key = randomString(40);
+    this.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('lock_feed_key', ?)", key);
+    return this.sql.exec("SELECT value FROM meta WHERE key='lock_feed_key'").one().value;
   }
 
   ready() {
@@ -186,6 +217,7 @@ export class BookingStore extends DurableObject {
       if (path === "/cancel") return await this.handleCancel(url);
       if (path === "/booking" && request.method === "GET") return await this.handleBooking(url);
       if (path === "/calendar.ics" && request.method === "GET") return this.handleIcal();
+      if (path === "/lock.ics" && request.method === "GET") return this.handleLockIcal(url);
       if (path.startsWith("/admin/")) return await this.handleAdmin(path, request);
       return json({ ok: false, error: "not_found" }, 404);
     } catch (err) {
@@ -498,6 +530,45 @@ export class BookingStore extends DurableObject {
     return new Response(out.join("\r\n") + "\r\n", { headers: { "content-type": "text/calendar; charset=utf-8", "cache-control": "no-store" } });
   }
 
+  // ------------------------------------------------------------ RemoteLOCK 取り込み用 iCal
+  // 確定した予約を「暗証番号が使える時間」のイベントとして出す。予約者のメールアドレスを含むため、
+  // URLの鍵（k）が合わないと見えない。キャンセルは STATUS:CANCELLED で残す（消すだけでは暗証番号が残るため）。
+  handleLockIcal(url) {
+    if (!safeEqual(url.searchParams.get("k") || "", this.lockFeedKey())) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
+    const c = this.cfg;
+    const rows = this.sql.exec(
+      "SELECT id,date,status,early_hours,guests,name,email,created_at,confirmed_at,canceled_at FROM bookings WHERE status IN ('confirmed','canceled') AND confirmed_at IS NOT NULL AND email IS NOT NULL AND email != '' AND date >= ? ORDER BY date",
+      addDays(todayJst(), -2),
+    ).toArray();
+    const stamp = (ms) => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+    const text = (v) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").trim();
+    const param = (v) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f"]+/g, " ").trim();
+    const at = (ymd, minutes) => stamp(toUtcMs(ymd) - JST + minutes * 60000); // 日本時間の「日付＋分」をUTC表記に
+    const out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KOMA HOUSE//Day Use Lock//JA", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:KOMA HOUSE 日帰り（暗証番号）", "X-WR-TIMEZONE:Asia/Tokyo"];
+    for (const r of rows) {
+      const canceled = r.status === "canceled";
+      const startMin = (c.START_HOUR - (r.early_hours || 0)) * 60 - c.LOCK_LEAD_MIN;
+      const endMin = c.END_HOUR * 60 + c.LOCK_TRAIL_MIN;
+      out.push(
+        "BEGIN:VEVENT",
+        `UID:${r.id}@lock.dayuse.koma-house.com`,
+        `DTSTAMP:${stamp((canceled && r.canceled_at) || r.confirmed_at || r.created_at)}`,
+        `LAST-MODIFIED:${stamp((canceled && r.canceled_at) || r.confirmed_at || r.created_at)}`,
+        `SEQUENCE:${canceled ? 1 : 0}`,
+        `DTSTART:${at(r.date, startMin)}`,
+        `DTEND:${at(r.date, endMin)}`,
+        `SUMMARY:${text(`KOMA HOUSE 日帰り ${r.name || ""}`)}`,
+        `DESCRIPTION:${text(`予約番号 ${r.id} / ${r.guests || "-"}名`)}`,
+        `ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN="${param(r.name || r.email)}":mailto:${param(r.email).replace(/\s+/g, "")}`,
+        `STATUS:${canceled ? "CANCELLED" : "CONFIRMED"}`,
+        "TRANSP:OPAQUE",
+        "END:VEVENT",
+      );
+    }
+    out.push("END:VCALENDAR");
+    return new Response(out.map(foldLine).join("\r\n") + "\r\n", { headers: { "content-type": "text/calendar; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex" } });
+  }
+
   // ------------------------------------------------------------ 管理
   async handleAdmin(path, request) {
     const auth = request.headers.get("authorization") || "";
@@ -507,7 +578,7 @@ export class BookingStore extends DurableObject {
       const rows = this.sql.exec("SELECT id,date,status,early_hours,guests,name,email,phone,note,amount,pay_type,created_at,confirmed_at,canceled_at FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
       let airhost = null;
       try { airhost = this.env.AIRHOST_ICAL_URL ? (await this.airhostEvents({ maxAgeMs: 60000 })).filter((e) => e.end >= todayJst()).length : null; } catch (_) { airhost = "error"; }
-      return json({ ok: true, bookings: rows, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL) } });
+      return json({ ok: true, bookings: rows, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL) }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN } });
     }
     if (request.method === "POST") {
       let body = {};
