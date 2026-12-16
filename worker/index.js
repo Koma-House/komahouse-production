@@ -541,16 +541,21 @@ export class BookingStore extends DurableObject {
     const c = this.cfg;
     const today = todayJst();
     const events = await this.airhostEvents({ maxAgeMs: forceAirhost ? 0 : 5 * 60000 });
-    const from = addDays(today, -1), to = addDays(today, c.WINDOW_DAYS + 1);
+    // カレンダーは翌々月の末日まで見せる。予約できるのは WINDOW_DAYS 日先までで、その先は「受付前」。
+    const last = new Date(Date.UTC(+today.slice(0, 4), +today.slice(5, 7) + 2, 0)).toISOString().slice(0, 10);
+    const span = Math.max(c.WINDOW_DAYS, Math.round((toUtcMs(last) - toUtcMs(today)) / 86400000));
+    const from = addDays(today, -1), to = addDays(today, span + 1);
     const own = new Set(this.sql.exec(`SELECT date FROM bookings WHERE status IN ${ACTIVE} AND date BETWEEN ? AND ?`, from, to).toArray().map((r) => r.date));
     const days = [];
-    for (let i = 0; i <= c.WINDOW_DAYS; i++) {
+    for (let i = 0; i <= span; i++) {
       const date = addDays(today, i);
-      let status = "open";
+      let status = i > c.WINDOW_DAYS ? "upcoming" : "open";
       if (i < c.MIN_LEAD_DAYS) status = "closed";
       else if (own.has(date) || own.has(addDays(date, -1)) || own.has(addDays(date, 1))) status = "full";
       else if (events.some((ev) => stayBlocksDay(ev, date))) status = "full";
-      days.push({ date, dow: dowOf(date), holidayRate: isHolidayRate(date), price: priceFor(date, 0, c), status });
+      const day = { date, dow: dowOf(date), holidayRate: isHolidayRate(date), price: priceFor(date, 0, c), status };
+      if (status === "upcoming") day.opensOn = addDays(date, -c.WINDOW_DAYS); // この日から受付
+      days.push(day);
     }
     return { today, days };
   }

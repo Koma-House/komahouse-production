@@ -107,6 +107,31 @@
     // カレンダー
     .duCal
         margin-top: 1.2em
+    .duCal_nav
+        display: flex
+        justify-content: space-between
+        align-items: center
+        margin-bottom: 1em
+    .duCal_month
+        font-size: 1.25em
+        letter-spacing: 0.04em
+    .duCal_navBtn
+        padding: 0.45em 1.2em 0.55em
+        border: v.$border
+        border-radius: 99rem
+        background-color: rgba(v.$white, 0.5)
+        font: inherit
+        font-size: 0.9em
+        color: v.$black
+        cursor: pointer
+        white-space: nowrap
+        +f.tra((background-color, opacity), 0.3s, 0s, ease)
+        @media (hover: hover) and (pointer: fine)
+            &:hover:not(:disabled)
+                background-color: v.$white
+        &:disabled
+            opacity: 0.3
+            cursor: default
     .duCal_head,
     .duCal_grid
         +f.grid(repeat(7, 1fr), auto, 8rem, 8rem)
@@ -154,6 +179,13 @@
         background: none
         cursor: default
         > *
+            opacity: 0.35
+    .duCal_cell.--upcoming
+        background: none
+        cursor: default
+        > *
+            opacity: 0.55
+        .duCal_mark
             opacity: 0.35
     .duCal_cell.--selected
         background-color: v.$black

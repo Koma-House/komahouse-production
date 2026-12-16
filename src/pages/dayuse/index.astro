@@ -87,11 +87,16 @@ const sections = [
                         <div id="du-booking" class="js--none">
                             <p>ご希望の日をお選びください。</p>
                             <div class="duCal">
+                                <div class="duCal_nav">
+                                    <button type="button" class="duCal_navBtn" id="du-cal-prev" aria-label="前の月を表示">‹ 前の月</button>
+                                    <p class="duCal_month" id="du-cal-month" aria-live="polite"></p>
+                                    <button type="button" class="duCal_navBtn" id="du-cal-next" aria-label="次の月を表示">次の月 ›</button>
+                                </div>
                                 <div class="duCal_head" aria-hidden="true">
                                     <span>月</span><span>火</span><span>水</span><span>木</span><span>金</span><span>土</span><span>日</span>
                                 </div>
                                 <div class="duCal_grid" id="du-calendar"></div>
-                                <p class="duCal_legend">○ ご予約いただけます　× 満室・受付終了</p>
+                                <p class="duCal_legend">○ ご予約いただけます　× 満室・受付終了　－ 受付前（ご利用日の14日前から受付）</p>
                             </div>
 
                             <form class="duForm js--none" id="du-form" novalidate>
