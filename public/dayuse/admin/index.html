@@ -20,7 +20,7 @@
   .chip { border: 1px solid #b9b0ab; border-radius: 99px; padding: 2px 12px; font-size: 13px; background: #fff; }
   .chip.ng { border-color: #a3341f; color: #a3341f; }
   .tablewrap { overflow-x: auto; background: #fff; border: 1px solid #ddd3cd; border-radius: 6px; }
-  table { border-collapse: collapse; width: 100%; min-width: 860px; }
+  table { border-collapse: collapse; width: 100%; min-width: 1280px; }
   th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid #eee5e0; vertical-align: top; font-size: 14px; }
   th { font-weight: 600; background: #faf3ef; white-space: nowrap; }
   td.num { white-space: nowrap; }
@@ -30,6 +30,13 @@
   .st-paid_conflict { color: #a3341f; font-weight: 600; }
   #msg { color: #a3341f; }
   .hide { display: none; }
+  .ok { color: #1d6b3a; }
+  .ng { color: #a3341f; }
+  .small { font-size: 12px; line-height: 1.5; }
+  td button { padding: 3px 9px; font-size: 12px; margin: 2px 2px 2px 0; white-space: nowrap; }
+  .roster td { background: #fffdfb; }
+  .roster table { min-width: 0; width: auto; }
+  .roster th, .roster td { font-size: 13px; padding: 5px 12px; }
 </style>
 </head>
 <body>
@@ -51,11 +58,15 @@
   <h2>予約一覧</h2>
   <div class="tablewrap">
     <table>
-      <thead><tr><th>利用日</th><th>状態</th><th>時間</th><th>お名前</th><th>人数</th><th>金額</th><th>連絡先</th><th>備考</th><th>予約番号</th><th></th></tr></thead>
+      <thead><tr><th>利用日</th><th>状態</th><th>時間</th><th>お名前</th><th>人数</th><th>ペット</th><th>金額</th><th>連絡先・住所</th><th>名簿</th><th>自動メール</th><th>備考</th><th>予約番号</th><th></th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </div>
   <p class="muted">※「キャンセル」はこの予約システム上で日付を空けるだけです。返金は fincode の管理画面で行ってください。</p>
+  <div class="row">
+    <button id="btn-csv" type="button" class="sub">利用者名簿をCSVでダウンロード</button>
+    <span class="muted">入力済みの利用者全員（氏名・住所・電話番号）が1行ずつ出力されます。</span>
+  </div>
 
   <h2>手動ブロック</h2>
   <p class="muted">オンライン以外で受けた予約や、メンテナンスの日を塞ぎます（AirHost にも前夜・当夜のブロックとして連携されます）。</p>
@@ -100,26 +111,66 @@
         '<span class="chip' + (s.mode === "live" ? "" : " ng") + '">fincode: ' + (s.mode === "live" ? "本番環境" : "テスト環境") + "</span>" +
         '<span class="chip' + (s.fincodeKey ? "" : " ng") + '">fincodeキー: ' + (s.fincodeKey ? "設定済み" : "未設定") + "</span>" +
         '<span class="chip' + (s.airhostEvents === null || s.airhostEvents === "error" ? " ng" : "") + '">AirHost連携: ' + (s.airhostEvents === null ? "未設定" : s.airhostEvents === "error" ? "取得エラー" : "取得OK（今後の予約・ブロック " + s.airhostEvents + " 件）") + "</span>" +
+        '<span class="chip' + (s.mail ? "" : " ng") + '">自動メール: ' + (s.mail ? "設定済み（前日メールは " + s.remindHour + ":00 に送信）" : "未設定") + "</span>" +
         '<span class="chip">通知: ' + (s.notify ? "設定済み" : "未設定") + "</span>";
       if (d.lock) {
         $("lock-url").textContent = d.lock.feedUrl;
         var hm = function (m) { return Math.floor(m / 60) + ":" + ("0" + (m % 60)).slice(-2); };
         $("lock-window").textContent = "当日 " + hm(600 - d.lock.leadMin) + "〜" + hm(1320 + d.lock.trailMin) + "（アーリーチェックインの場合は、その開始の " + d.lock.leadMin + " 分前から）";
       }
+      var when = function (ms) { if (!ms) return ""; var t = new Date(ms + 9 * 3600000); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + " " + t.getUTCHours() + ":" + ("0" + t.getUTCMinutes()).slice(-2); };
       $("rows").innerHTML = d.bookings.map(function (b) {
         var start = 10 - (b.early_hours || 0);
-        return "<tr><td class='num'>" + esc(b.date) + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + start + ":00〜22:00</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone) + "<br>" + esc(b.email) + "</td><td>" + esc(b.note) + "</td><td class='num'>" + esc(b.id) + "</td><td>" +
+        var isBooking = !!b.email;
+        var confirmed = b.status === "confirmed" && isBooking;
+        var pets = (b.pets_small || 0) + (b.pets_large || 0);
+        var petText = pets ? "犬" + pets + "頭<div class='small muted'>" + (b.pets_small ? "10kg未満 " + b.pets_small : "") + (b.pets_small && b.pets_large ? "／" : "") + (b.pets_large ? "10kg以上 " + b.pets_large : "") + "</div>" : (isBooking ? "なし" : "");
+        var roster = !isBooking ? "" : (b.roster_done_at ? "<span class='ok'>入力済み</span>" : "<span class='ng'>未入力</span>") + " <span class='small muted'>" + (b.roster_count || 0) + "/" + (b.guests || 0) + "名</span>" + (b.roster_count ? "<div><button class='sub' data-roster='" + esc(b.id) + "'>名簿を見る</button></div>" : "");
+        var mail = !isBooking ? "" :
+          "<div class='small'>予約完了: " + (b.confirm_mail_at ? "<span class='ok'>送信済み</span> " + when(b.confirm_mail_at) : "<span class='ng'>未送信</span>") + "</div>" +
+          "<div class='small'>前日案内: " + (b.remind_mail_at ? "<span class='ok'>送信済み</span> " + when(b.remind_mail_at) : "未送信") + "</div>" +
+          (b.mail_error ? "<div class='small ng'>送信エラー（" + (b.mail_attempts || 0) + "回）: " + esc(b.mail_error) + "</div>" : "") +
+          (confirmed ? "<div><button class='sub' data-resend='confirm' data-id='" + esc(b.id) + "'>予約完了を再送</button><button class='sub' data-resend='remind' data-id='" + esc(b.id) + "'>前日案内を送る</button></div>" : "");
+        return "<tr><td class='num'>" + esc(b.date) + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + start + ":00〜22:00</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td>" + petText + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone || "") + "<br>" + esc(b.email || "") + (b.address ? "<div class='small'>" + esc(b.address) + "</div>" : "") + "</td><td>" + roster + "</td><td>" + mail + "</td><td>" + esc(b.note || "") + "</td><td class='num small'>" + esc(b.id) + "</td><td>" +
           (b.status === "confirmed" ? "<button class='sub' data-cancel='" + esc(b.id) + "' data-label='" + esc(b.date + " " + (b.name || "")) + "'>キャンセル</button>" : "") + "</td></tr>";
-      }).join("") || "<tr><td colspan='10' class='muted'>予約はまだありません。</td></tr>";
+      }).join("") || "<tr><td colspan='13' class='muted'>予約はまだありません。</td></tr>";
     }).catch(function () { $("msg").textContent = "通信エラーが発生しました。"; });
   }
 
   $("btn-login").addEventListener("click", function () { token = $("token").value.trim(); load(); });
   $("token").addEventListener("keydown", function (e) { if (e.key === "Enter") { token = $("token").value.trim(); load(); } });
   $("rows").addEventListener("click", function (e) {
-    var id = e.target && e.target.getAttribute && e.target.getAttribute("data-cancel");
+    var t = e.target;
+    if (!t || !t.getAttribute) return;
+    // 名簿を見る（その行の下に開く。もう一度押すと閉じる）
+    var rid = t.getAttribute("data-roster");
+    if (rid) {
+      var tr = t.closest("tr"), next = tr.nextElementSibling;
+      if (next && next.classList.contains("roster")) { next.remove(); return; }
+      call("/roster?id=" + encodeURIComponent(rid)).then(function (d) {
+        if (!d.ok) { $("msg").textContent = "名簿を読み込めませんでした。"; return; }
+        var row = document.createElement("tr");
+        row.className = "roster";
+        row.innerHTML = "<td colspan='13'><table><thead><tr><th>番号</th><th>氏名</th><th>住所</th><th>電話番号</th></tr></thead><tbody>" +
+          d.guests.map(function (g) { return "<tr><td>" + g.idx + "</td><td>" + esc(g.name) + "</td><td>" + esc(g.address) + "</td><td>" + esc(g.phone) + "</td></tr>"; }).join("") + "</tbody></table></td>";
+        tr.parentNode.insertBefore(row, tr.nextSibling);
+      });
+      return;
+    }
+    // 自動メールの再送
+    var kind = t.getAttribute("data-resend");
+    if (kind) {
+      if (t.getAttribute("data-armed") !== "1") { t.setAttribute("data-armed", "1"); t.textContent = "もう一度押すと送信"; return; }
+      t.disabled = true;
+      call("/resend", { method: "POST", body: JSON.stringify({ id: t.getAttribute("data-id"), kind: kind }) }).then(function (d) {
+        if (!d.ok) $("msg").textContent = d.message || "送信できませんでした。";
+        load();
+      });
+      return;
+    }
+    var id = t.getAttribute("data-cancel");
     if (!id) return;
-    var btn = e.target;
+    var btn = t;
     if (btn.getAttribute("data-armed") !== "1") { btn.setAttribute("data-armed", "1"); btn.textContent = "もう一度押すと確定"; return; }
     call("/cancel", { method: "POST", body: JSON.stringify({ id: id }) }).then(load);
   });
@@ -130,6 +181,18 @@
       if (!d.ok) { $("msg").textContent = d.message || "ブロックできませんでした。"; return; }
       $("block-note").value = ""; load();
     });
+  });
+  $("btn-csv").addEventListener("click", function () {
+    fetch(API + "/roster.csv", { headers: { authorization: "Bearer " + token } }).then(function (r) {
+      if (!r.ok) throw new Error("csv");
+      return r.blob();
+    }).then(function (blob) {
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "koma-dayuse-roster.csv";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    }).catch(function () { $("msg").textContent = "CSVをダウンロードできませんでした。"; });
   });
   $("ical-url").textContent = location.origin + "/dayuse/api/calendar.ics";
   if (token) load();
