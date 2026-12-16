@@ -7,6 +7,10 @@ type Config = {
   earlyMaxHours: number;
   maxGuests: number;
   mode: "test" | "live";
+  petFee: number;
+  petFeeLarge: number;
+  petMax: number;
+  petLargeMax: number;
 };
 
 const API = "/dayuse/api";
@@ -111,12 +115,28 @@ export async function dayuse_init() {
   const submit = $<HTMLButtonElement>("du-submit")!;
   if (config) guests.max = String(config.maxGuests);
 
+  const petsSmall = $<HTMLSelectElement>("du-pets-small")!;
+  const petsLarge = $<HTMLSelectElement>("du-pets-large")!;
+  const petAgreeWrap = $("du-agree-pet-wrap")!;
+  const petAgree = $<HTMLInputElement>("du-agree-pet")!;
+  const breakdown = $("du-breakdown")!;
+
   function updateTotal() {
     if (!selected || !config) return;
     const hours = Number(early.value);
     const start = config.startHour - hours;
+    const ps = Number(petsSmall.value), pl = Number(petsLarge.value);
+    const earlyFee = hours * config.earlyPerHour;
+    const petFee = ps * config.petFee + pl * config.petFeeLarge;
     dateOut.textContent = `${dateLabel(selected)} ${start}:00〜${config.endHour}:00`;
-    total.textContent = yen(selected.price + hours * config.earlyPerHour);
+    total.textContent = yen(selected.price + earlyFee + petFee);
+    const parts = [`基本料金 ${yen(selected.price)}`];
+    if (earlyFee) parts.push(`アーリーチェックイン ${yen(earlyFee)}`);
+    if (petFee) parts.push(`ペット同伴 ${yen(petFee)}`);
+    breakdown.textContent = parts.length > 1 ? `内訳：${parts.join(" ＋ ")}` : "";
+    const hasPets = ps + pl > 0;
+    petAgreeWrap.classList.toggle("js--none", !hasPets);
+    if (!hasPets) petAgree.checked = false;
   }
   function select(day: Day) {
     selected = day;
@@ -127,6 +147,8 @@ export async function dayuse_init() {
     if (wasHidden) form!.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
   early.addEventListener("change", updateTotal);
+  petsSmall.addEventListener("change", updateTotal);
+  petsLarge.addEventListener("change", updateTotal);
 
   function setErrors(errors: Record<string, string>) {
     form!.querySelectorAll<HTMLElement>("[data-error]").forEach((el) => {
@@ -146,6 +168,10 @@ export async function dayuse_init() {
       name: String(fd.get("name") ?? "").trim(),
       email: String(fd.get("email") ?? "").trim(),
       phone: String(fd.get("phone") ?? "").trim(),
+      address: String(fd.get("address") ?? "").trim(),
+      petsSmall: Number(fd.get("petsSmall")),
+      petsLarge: Number(fd.get("petsLarge")),
+      agreePet: petAgree.checked,
       note: String(fd.get("note") ?? "").trim(),
       agree: $<HTMLInputElement>("du-agree")!.checked,
     };
@@ -196,6 +222,12 @@ export async function dayuseThanks_init() {
     set("du-t-date", `${y}年${m}月${d}日（${DOW[bk.dow]}）`);
     set("du-t-time", `${bk.startHour}:00〜${bk.endHour}:00`);
     set("du-t-guests", `${bk.guests}名`);
+    set("du-t-pets", bk.pets ?? "なし");
+    const roster = $<HTMLAnchorElement>("du-t-roster");
+    if (roster) {
+      roster.href = `/dayuse/guests/?b=${encodeURIComponent(b)}&k=${encodeURIComponent(k)}`;
+      if (bk.rosterDone) roster.textContent = "ご利用者情報を確認・修正する";
+    }
     set("du-t-name", `${bk.name} 様`);
     set("du-t-amount", `${yen(bk.amount)}（税込）`);
     set("du-t-email", bk.email);
@@ -203,4 +235,183 @@ export async function dayuseThanks_init() {
   } catch {
     fallback.classList.remove("js--none");
   }
+}
+
+// ご利用者情報の入力ページ（/dayuse/guests/）
+type Person = { name: string; address: string; phone: string };
+
+export async function dayuseGuests_init() {
+  const box = $("du-roster");
+  const fallback = $("du-roster-fallback");
+  const form = $<HTMLFormElement>("du-r-form");
+  const rowsEl = $("du-r-rows");
+  if (!box || !fallback || !form || !rowsEl) return;
+  const params = new URLSearchParams(location.search);
+  const b = params.get("b"), k = params.get("k");
+  const url = `${API}/roster?b=${encodeURIComponent(b ?? "")}&k=${encodeURIComponent(k ?? "")}`;
+  const message = $("du-r-message")!;
+  const say = (text: string) => { message.textContent = text; message.classList.toggle("js--none", !text); };
+
+  let data: any;
+  try {
+    if (!b || !k) throw new Error("no id");
+    const res = await fetch(url, { headers: { accept: "application/json" } });
+    data = await res.json();
+    if (!data.ok) {
+      const t = $("du-r-fallback-text");
+      if (t && data.message) t.textContent = data.message;
+      throw new Error("not ok");
+    }
+  } catch {
+    fallback.classList.remove("js--none");
+    return;
+  }
+
+  const bk = data.booking;
+  const [y, m, d] = bk.date.split("-").map(Number);
+  const set = (id: string, text: string) => { const el = $(id); if (el) el.textContent = text; };
+  set("du-r-id", bk.id);
+  set("du-r-date", `${y}年${m}月${d}日（${DOW[bk.dow]}）`);
+  set("du-r-time", `${bk.startHour}:00〜${bk.endHour}:00`);
+  set("du-r-guests", `${bk.guests}名`);
+
+  const saved: Person[] = data.guests ?? [];
+  const lead: Person = saved[0] ?? { name: bk.name, address: bk.address, phone: bk.phone };
+  const people: HTMLFieldSetElement[] = [];
+  const field = (fs: HTMLFieldSetElement, name: string) => fs.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+  const same = (fs: HTMLFieldSetElement) => fs.querySelector<HTMLInputElement>("input[data-same]");
+
+  function syncSame() {
+    const first = people[0];
+    if (!first) return;
+    people.slice(1).forEach((fs) => {
+      const box = same(fs);
+      const on = Boolean(box && box.checked);
+      ["address", "phone"].forEach((n) => {
+        const input = field(fs, n);
+        input.readOnly = on;
+        if (on) input.value = field(first, n).value;
+      });
+    });
+  }
+
+  function addPerson(p?: Person, required = true) {
+    const i = people.length;
+    const fs = document.createElement("fieldset");
+    fs.className = "duRoster_person";
+    const legend = document.createElement("legend");
+    legend.textContent = i === 0 ? "ご利用者 1（代表者）" : `ご利用者 ${i + 1}${required ? "" : "（追加）"}`;
+    fs.appendChild(legend);
+    const dl = document.createElement("dl");
+    const row = (label: string, name: string, type: string, max: number, auto: string) => {
+      const div = document.createElement("div");
+      div.className = "duForm_row";
+      const dt = document.createElement("dt");
+      const lab = document.createElement("label");
+      const id = `du-r-${name}-${i}`;
+      lab.htmlFor = id;
+      lab.textContent = label;
+      dt.appendChild(lab);
+      const dd = document.createElement("dd");
+      const input = document.createElement("input");
+      Object.assign(input, { id, name, type, maxLength: max, autocomplete: i === 0 ? auto : "off" });
+      input.value = p ? (p as any)[name] ?? "" : "";
+      dd.appendChild(input);
+      div.append(dt, dd);
+      return div;
+    };
+    dl.appendChild(row("氏名", "name", "text", 60, "name"));
+    if (i > 0) {
+      const div = document.createElement("div");
+      div.className = "duForm_row --same";
+      const dt = document.createElement("dt");
+      const dd = document.createElement("dd");
+      const lab = document.createElement("label");
+      lab.className = "duForm_agree --inline";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.dataset.same = "1";
+      box.checked = p ? p.address === lead.address && p.phone === lead.phone : false;
+      box.addEventListener("change", syncSame);
+      const span = document.createElement("span");
+      span.textContent = "住所・電話番号は代表者と同じ";
+      lab.append(box, span);
+      dd.appendChild(lab);
+      div.append(dt, dd);
+      dl.appendChild(div);
+    }
+    dl.appendChild(row("住所", "address", "text", 200, "street-address"));
+    dl.appendChild(row("電話番号", "phone", "tel", 20, "tel"));
+    fs.appendChild(dl);
+    const err = document.createElement("p");
+    err.className = "duForm_error";
+    err.dataset.rowError = "1";
+    fs.appendChild(err);
+    rowsEl!.appendChild(fs);
+    people.push(fs);
+    if (i === 0) fs.addEventListener("input", syncSame);
+  }
+
+  const count = Math.max(bk.guests, saved.length);
+  for (let i = 0; i < count; i++) addPerson(i === 0 ? lead : saved[i], i < bk.guests);
+  syncSame();
+
+  const addBtn = $<HTMLButtonElement>("du-r-add")!;
+  const submit = $<HTMLButtonElement>("du-r-submit")!;
+  addBtn.addEventListener("click", () => {
+    if (people.length >= (data.maxGuests ?? 30)) return;
+    addPerson(undefined, false);
+    syncSame();
+    field(people[people.length - 1], "name").focus();
+  });
+
+  if (!data.editable) {
+    form.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button").forEach((el) => { el.disabled = true; });
+    say("ご利用日を過ぎたため、内容の変更はできません。");
+  } else if (data.done) {
+    say("ご利用者情報は登録済みです。内容を修正する場合は、書き換えて「この内容で登録する」を押してください。");
+    submit.textContent = "修正した内容で登録する";
+  }
+  box.classList.remove("js--none");
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    syncSame();
+    const formErr = form.querySelector<HTMLElement>('[data-error="form"]')!;
+    formErr.textContent = "";
+    people.forEach((fs) => { fs.querySelector<HTMLElement>("[data-row-error]")!.textContent = ""; });
+    // 追加した欄で、何も入力していないものは送らない
+    const list: Person[] = [];
+    const index: number[] = [];
+    people.forEach((fs, i) => {
+      const p = { name: field(fs, "name").value.trim(), address: field(fs, "address").value.trim(), phone: field(fs, "phone").value.trim() };
+      const untouched = !p.name && (same(fs)?.checked || (!p.address && !p.phone));
+      if (i >= bk.guests && untouched) return;
+      list.push(p);
+      index.push(i);
+    });
+    submit.disabled = true;
+    const label = submit.textContent;
+    submit.textContent = "登録しています…";
+    try {
+      const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ guests: list }) });
+      const out = await res.json();
+      if (out.ok) {
+        say(out.done ? "ご利用者情報を登録しました。ご協力ありがとうございます。当日お会いできることを、楽しみにしております。" : `ご利用者情報を登録しました（${out.count}名／${out.required}名）。残りの方の情報も、チェックインまでにご入力ください。`);
+        submit.textContent = "修正した内容で登録する";
+        submit.disabled = false;
+        message.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+      Object.entries(out.errors ?? {}).forEach(([i, text]) => {
+        const fs = people[index[Number(i)]];
+        if (fs) fs.querySelector<HTMLElement>("[data-row-error]")!.textContent = String(text);
+      });
+      formErr.textContent = out.message ?? "登録できませんでした。時間をおいてお試しください。";
+    } catch {
+      formErr.textContent = "通信エラーが発生しました。時間をおいてお試しください。";
+    }
+    submit.disabled = false;
+    submit.textContent = label;
+  });
 }
