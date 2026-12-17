@@ -57,6 +57,7 @@ const DEFAULTS = {
   STAY_CHECKOUT_HOUR: 11,
   STAY_MAX_GUESTS: 10,
   STAY_MAX_NIGHTS: 7, // 8泊以上はメール・公式LINEで個別に受ける
+  STAY_EARLY_MAX_HOURS: 2, // 宿泊のアーリーチェックインは最大2時間（12:00 から）。料金は日帰りと同じ EARLY_PER_HOUR
   STAY_PEAK_RATE: 10, // 金・土・祝前日の割増（%）
   STAY_PEAK_RATE_LARGE: 15, // 同上・5名以上のとき（%）
   STAY_EARLY_DAYS: 14, // 1〜3名は、チェックイン日の14日前から通常料金
@@ -139,7 +140,7 @@ export function priceFor(ymd, earlyHours, c = DEFAULTS, petsSmall = 0, petsLarge
 
 // 宿泊料金。1泊ごとに「基本料金（人数）→ 金土祝前日の割増 → ハイシーズン → 早期予約の割増（1〜3名）→ 連泊割引」の順に掛ける。
 export const isStayPeak = (ymd) => dowOf(ymd) === 5 || dowOf(ymd) === 6 || HOLIDAYS.has(addDays(ymd, 1));
-export function stayQuote(checkIn, nights, guests, today, c = DEFAULTS, petsSmall = 0, petsLarge = 0) {
+export function stayQuote(checkIn, nights, guests, today, c = DEFAULTS, petsSmall = 0, petsLarge = 0, earlyHours = 0) {
   const base = (STAY_TIERS.find(([max]) => guests <= max) || STAY_TIERS[STAY_TIERS.length - 1])[1];
   const early = guests <= 3 && Math.round((toUtcMs(checkIn) - toUtcMs(today)) / 86400000) > c.STAY_EARLY_DAYS;
   const list = [];
@@ -158,7 +159,8 @@ export function stayQuote(checkIn, nights, guests, today, c = DEFAULTS, petsSmal
     list.push({ date, peak, season: Boolean(season), discounted: i >= 1, price });
   }
   const pets = (petsSmall * c.PET_FEE + petsLarge * c.PET_FEE_LARGE) * nights;
-  return { base, early, nights: list, room, pets, total: room + pets };
+  const earlyCheckin = earlyHours * c.EARLY_PER_HOUR; // アーリーチェックイン（1時間ごと）
+  return { base, early, nights: list, room, pets, earlyCheckin, total: room + pets + earlyCheckin };
 }
 
 // ---------------------------------------------------------------- iCal
@@ -472,7 +474,7 @@ export class BookingStore extends DurableObject {
   kindJa(b) { return b.kind === "stay" ? "宿泊" : "日帰り"; }
   whenText(b) {
     const c = this.cfg;
-    if (b.kind === "stay") return `${b.date} 〜 ${addDays(b.date, b.nights)}（${b.nights}泊）`;
+    if (b.kind === "stay") return `${b.date} 〜 ${addDays(b.date, b.nights)}（${b.nights}泊${b.early_hours ? `・${c.STAY_CHECKIN_HOUR - b.early_hours}:00チェックイン` : ""}）`;
     return `${b.date}（${c.START_HOUR - b.early_hours}:00〜${c.END_HOUR}:00）`;
   }
 
@@ -514,7 +516,7 @@ export class BookingStore extends DurableObject {
     const c = this.cfg;
     if (b.kind === "stay") return [
       `予約番号：${b.id}`,
-      `チェックイン：${this.dateJa(b.date)} ${c.STAY_CHECKIN_HOUR}:00〜`,
+      `チェックイン：${this.dateJa(b.date)} ${c.STAY_CHECKIN_HOUR - (b.early_hours || 0)}:00〜${b.early_hours ? "（アーリーチェックイン）" : ""}`,
       `チェックアウト：${this.dateJa(addDays(b.date, b.nights))} ${c.STAY_CHECKOUT_HOUR}:00まで`,
       `ご宿泊：${b.nights}泊`,
       `ご宿泊人数：${b.guests}名`,
@@ -795,6 +797,7 @@ export class BookingStore extends DurableObject {
       petFee: c.PET_FEE, petFeeLarge: c.PET_FEE_LARGE, petMax: c.PET_MAX, petLargeMax: c.PET_LARGE_MAX,
       stay: {
         checkinHour: c.STAY_CHECKIN_HOUR, checkoutHour: c.STAY_CHECKOUT_HOUR, maxGuests: c.STAY_MAX_GUESTS, maxNights: c.STAY_MAX_NIGHTS,
+        earlyMaxHours: c.STAY_EARLY_MAX_HOURS, earlyPerHour: c.EARLY_PER_HOUR,
         tiers: STAY_TIERS, peakRate: c.STAY_PEAK_RATE, peakRateLarge: c.STAY_PEAK_RATE_LARGE,
         earlyDays: c.STAY_EARLY_DAYS, earlyRate: c.STAY_EARLY_RATE, longOff: c.STAY_LONG_OFF, windowDays: c.STAY_WINDOW_DAYS,
       },
@@ -835,7 +838,10 @@ export class BookingStore extends DurableObject {
       // 宿泊が入っている夜、または日帰り（当日・翌日）と重なる夜は満室
       else if (blocks.some((ev) => ev.start <= date && date < ev.end) || own.days.has(date) || own.days.has(addDays(date, 1))) status = "full";
       const season = STAY_SEASONS.find((x) => x.from <= date && date <= x.to);
-      nights.push({ date, dow: dowOf(date), holiday: HOLIDAYS.has(date), peak: isStayPeak(date), seasonRate: season ? season.rate : 0, status });
+      // アーリーチェックインを選べるのは、前日に宿泊も日帰りも入っていない日だけ（清掃の時間を確保するため）
+      const prev = addDays(date, -1);
+      const earlyOk = !blocks.some((ev) => ev.start <= prev && prev < ev.end) && !own.days.has(prev);
+      nights.push({ date, dow: dowOf(date), holiday: HOLIDAYS.has(date), peak: isStayPeak(date), seasonRate: season ? season.rate : 0, status, earlyOk });
     }
     return { today, nights };
   }
@@ -862,7 +868,8 @@ export class BookingStore extends DurableObject {
 
     const stay = body.kind === "stay";
     const date = body.date;
-    const early = stay ? 0 : Number(body.earlyHours || 0);
+    const early = Number(body.earlyHours || 0);
+    const earlyMax = stay ? c.STAY_EARLY_MAX_HOURS : c.EARLY_MAX_HOURS;
     const nights = stay ? Number(body.nights) : 0;
     const maxGuests = stay ? c.STAY_MAX_GUESTS : c.MAX_GUESTS;
     const guests = Number(body.guests);
@@ -876,7 +883,7 @@ export class BookingStore extends DurableObject {
     const errors = {};
     if (!isYmd(date)) errors.date = stay ? "チェックイン日を選択してください。" : "ご利用日を選択してください。";
     if (stay && (!Number.isInteger(nights) || nights < 1 || nights > c.STAY_MAX_NIGHTS)) errors.date = `ご宿泊は1〜${c.STAY_MAX_NIGHTS}泊でお選びください。`;
-    if (!Number.isInteger(early) || early < 0 || early > c.EARLY_MAX_HOURS) errors.earlyHours = "アーリーチェックインの時間を確認してください。";
+    if (!Number.isInteger(early) || early < 0 || early > earlyMax) errors.earlyHours = "アーリーチェックインの時間を確認してください。";
     if (!Number.isInteger(guests) || guests < 1 || guests > maxGuests) errors.guests = `${stay ? "ご宿泊人数" : "ご利用人数"}は1〜${maxGuests}名で入力してください。`;
     if (name.length < 1 || name.length > 60) errors.name = "お名前を入力してください。";
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) errors.email = "メールアドレスを確認してください。";
@@ -904,12 +911,13 @@ export class BookingStore extends DurableObject {
     }
 
     // 直前に AirHost の最新カレンダーで再確認
-    let open = false, today;
+    let open = false, today, earlyOk = true;
     try {
       if (stay) {
         const r = await this.computeNights({ forceAirhost: true });
         today = r.today;
         open = true;
+        earlyOk = Boolean((r.nights.find((x) => x.date === date) || {}).earlyOk);
         for (let i = 0; i < nights; i++) {
           const n = r.nights.find((x) => x.date === addDays(date, i));
           if (!n || n.status !== "open") open = false;
@@ -925,10 +933,14 @@ export class BookingStore extends DurableObject {
     }
     if (!open) return json({ ok: false, error: "unavailable", message: stay ? "申し訳ありません。この日程は予約を受け付けられません。別の日程をお選びください。" : "申し訳ありません。この日は予約を受け付けられません。別の日をお選びください。" }, 409);
 
+    if (stay && early > 0 && !earlyOk) {
+      return json({ ok: false, error: "validation", errors: { earlyHours: "前日にご利用があるため、この日程ではアーリーチェックインをお選びいただけません。" }, message: "入力内容を確認してください。" }, 400);
+    }
+
     const now = Date.now();
     const id = `${stay ? "ST" : "DU"}${date.replace(/-/g, "")}${randomString(10)}`;
     const token = randomString(32, "0123456789abcdef");
-    const amount = stay ? stayQuote(date, nights, guests, today, c, petsSmall, petsLarge).total : priceFor(date, early, c, petsSmall, petsLarge);
+    const amount = stay ? stayQuote(date, nights, guests, today, c, petsSmall, petsLarge, early).total : priceFor(date, early, c, petsSmall, petsLarge);
     // 宿泊は、画面に出ていた金額と違うとき（日付が変わって早期予約の割増が外れた等）は、決済に進めずに知らせる
     if (stay && body.amount !== undefined && Number(body.amount) !== amount) {
       return json({ ok: false, error: "price_changed", amount, message: `料金が更新されました（${yen(amount)}円）。内容をご確認のうえ、もう一度お進みください。` }, 409);
@@ -963,7 +975,7 @@ export class BookingStore extends DurableObject {
         pay_type: c.PAY_TYPES,
         amount: String(amount),
         order_id: id,
-        client_field_1: stay ? `宿泊 ${date} から${nights}泊` : `日帰り ${date} ${startHour}:00-${c.END_HOUR}:00`,
+        client_field_1: stay ? `宿泊 ${date} から${nights}泊${early ? ` IN ${c.STAY_CHECKIN_HOUR - early}:00` : ""}` : `日帰り ${date} ${startHour}:00-${c.END_HOUR}:00`,
         client_field_2: `${name} / ${guests}名${petsSmall + petsLarge ? ` / 犬${petsSmall + petsLarge}頭` : ""}`.slice(0, 100),
         client_field_3: phone,
       },
@@ -1033,7 +1045,7 @@ export class BookingStore extends DurableObject {
     const c = this.cfg;
     if (b.kind === "stay") {
       const out = addDays(b.date, b.nights);
-      return { dateText: `${this.dateJa(b.date)}〜${+out.slice(5, 7)}月${+out.slice(8, 10)}日（${"日月火水木金土"[dowOf(out)]}）・${b.nights}泊`, timeText: `チェックイン ${c.STAY_CHECKIN_HOUR}:00〜／チェックアウト 〜${c.STAY_CHECKOUT_HOUR}:00` };
+      return { dateText: `${this.dateJa(b.date)}〜${+out.slice(5, 7)}月${+out.slice(8, 10)}日（${"日月火水木金土"[dowOf(out)]}）・${b.nights}泊`, timeText: `チェックイン ${c.STAY_CHECKIN_HOUR - (b.early_hours || 0)}:00〜${b.early_hours ? "（アーリーチェックイン）" : ""}／チェックアウト 〜${c.STAY_CHECKOUT_HOUR}:00` };
     }
     return { dateText: this.dateJa(b.date), timeText: `${c.START_HOUR - b.early_hours}:00〜${c.END_HOUR}:00` };
   }
@@ -1130,9 +1142,9 @@ export class BookingStore extends DurableObject {
     const out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KOMA HOUSE//Day Use Lock//JA", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:KOMA HOUSE 自社サイト予約（暗証番号）", "X-WR-TIMEZONE:Asia/Tokyo"];
     for (const r of rows) {
       const canceled = r.status === "canceled";
-      // 日帰り: 利用開始の30分前〜終了の30分後。宿泊: チェックインの30分前〜チェックアウトの30分後。
+      // 日帰り: 利用開始の30分前〜終了の30分後。宿泊: チェックインの30分前〜チェックアウトの30分後。アーリーチェックインはその分早める。
       const stay = r.kind === "stay";
-      const startMin = (stay ? c.STAY_CHECKIN_HOUR : c.START_HOUR - (r.early_hours || 0)) * 60 - c.LOCK_LEAD_MIN;
+      const startMin = ((stay ? c.STAY_CHECKIN_HOUR : c.START_HOUR) - (r.early_hours || 0)) * 60 - c.LOCK_LEAD_MIN;
       const endMin = (stay ? c.STAY_CHECKOUT_HOUR : c.END_HOUR) * 60 + c.LOCK_TRAIL_MIN;
       const endDate = stay ? addDays(r.date, r.nights) : r.date;
       out.push(
