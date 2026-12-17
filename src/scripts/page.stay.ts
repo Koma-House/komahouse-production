@@ -1,6 +1,6 @@
 // 宿泊予約ページ（/stay/）。人数と日程を選ぶと料金を計算し、予約者情報を入力して決済（fincode）へ進む。
 // 料金はここでも計算して表示するが、決済する金額はサーバー（worker/index.js の stayQuote）が計算したものを使う。
-type Night = { date: string; dow: number; holiday: boolean; peak: boolean; seasonRate: number; status: "open" | "full" | "closed" | "upcoming" };
+type Night = { date: string; dow: number; holiday: boolean; peak: boolean; seasonRate: number; status: "open" | "full" | "closed" | "upcoming"; earlyOk: boolean };
 type StayConfig = {
   checkinHour: number;
   checkoutHour: number;
@@ -13,6 +13,8 @@ type StayConfig = {
   earlyRate: number;
   longOff: number;
   windowDays: number;
+  earlyMaxHours: number;
+  earlyPerHour: number;
 };
 type Config = { mode: "test" | "live"; petFee: number; petFeeLarge: number; stay: StayConfig };
 type Line = { date: string; price: number; tags: string[] };
@@ -216,6 +218,10 @@ export async function stay_init() {
   const petsLarge = $<HTMLSelectElement>("st-pets-large")!;
   const petAgreeWrap = $("st-agree-pet-wrap")!;
   const petAgree = $<HTMLInputElement>("st-agree-pet")!;
+  const earlySel = $<HTMLSelectElement>("st-early")!;
+  const earlyNote = $("st-early-note")!;
+  const inTime = $("st-in-time")!;
+  for (let h = 1; h <= S.earlyMaxHours; h++) earlySel.add(new Option(`${S.checkinHour - h}:00から入室（+${yen(h * S.earlyPerHour)}）`, String(h)));
   let amount = 0;
 
   function updateTotal() {
@@ -228,7 +234,15 @@ export async function stay_init() {
     const count = diffDays(checkIn, checkOut);
     const lines = quote(checkIn, count, g);
     const petFee = (ps * config.petFee + pl * config.petFeeLarge) * count;
-    amount = lines.reduce((sum, l) => sum + l.price, 0) + petFee;
+    // アーリーチェックインは、前日にご利用がない日だけ選べる
+    const earlyOk = byDate.get(checkIn)?.earlyOk === true;
+    if (!earlyOk) earlySel.value = "0";
+    earlySel.disabled = !earlyOk;
+    earlyNote.classList.toggle("js--none", earlyOk);
+    const earlyHours = Number(earlySel.value);
+    const earlyFee = earlyHours * S.earlyPerHour;
+    inTime.textContent = `${S.checkinHour - earlyHours}:00〜`;
+    amount = lines.reduce((sum, l) => sum + l.price, 0) + petFee + earlyFee;
     guestsLabel.textContent = `${g}名`;
     total.textContent = yen(amount);
     breakdown.textContent = "";
@@ -247,6 +261,7 @@ export async function stay_init() {
       breakdown.appendChild(li);
     };
     lines.forEach((l, i) => add(`${i + 1}泊目　${label(l.date)}`, yen(l.price), l.tags.join("／")));
+    if (earlyFee) add(`アーリーチェックイン　${S.checkinHour - earlyHours}:00から入室`, yen(earlyFee));
     if (petFee) add(`ペット同伴　${ps + pl}頭 × ${count}泊`, yen(petFee));
   }
 
@@ -289,6 +304,7 @@ export async function stay_init() {
     update();
   });
   guestsSel.addEventListener("change", () => { updateTotal(); renderMonth(); });
+  earlySel.addEventListener("change", updateTotal);
   petsSmall.addEventListener("change", updateTotal);
   petsLarge.addEventListener("change", updateTotal);
   update();
@@ -310,6 +326,7 @@ export async function stay_init() {
       date: checkIn,
       nights: diffDays(checkIn, checkOut),
       guests: guests(),
+      earlyHours: Number(earlySel.value),
       amount,
       name: String(fd.get("name") ?? "").trim(),
       email: String(fd.get("email") ?? "").trim(),
