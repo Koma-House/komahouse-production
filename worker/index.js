@@ -90,6 +90,7 @@ function config(env) {
   if (!c.PAY_TYPES.length) c.PAY_TYPES = ["Card"];
   c.SITE_ORIGIN = (env.SITE_ORIGIN || "https://koma-house.com").replace(/\/$/, "");
   c.CONTACT_EMAIL = env.CONTACT_EMAIL || "info@koma-house.com"; // 予約関係の窓口
+  c.CONTACT_LINE = env.CONTACT_LINE || "https://lin.ee/tYnh42z"; // 公式LINE（お問い合わせはメールまたは公式LINE）
   c.NOTIFY_EMAIL = env.NOTIFY_EMAIL === undefined ? c.CONTACT_EMAIL : env.NOTIFY_EMAIL; // 自動メールの控え（BCC）。空にすると送らない
   return c;
 }
@@ -492,7 +493,7 @@ export class BookingStore extends DurableObject {
   }
   signature() {
     const c = this.cfg;
-    return ["――――――――――――", "KOMA HOUSE（呼間）", "千葉県木更津市文京2丁目6番6号", c.CONTACT_EMAIL, "https://koma-house.com/"];
+    return ["――――――――――――", "KOMA HOUSE（呼間）", "千葉県木更津市文京2丁目6番6号", c.CONTACT_EMAIL, `公式LINE：${c.CONTACT_LINE}`, "https://koma-house.com/"];
   }
   static get ROSTER_NOTICE() { return "当施設は旅館業に基づき営業しているため日帰り利用の場合でも利用者全員の情報入力をお願いしており、チェックインまでに完了するようお願いします。"; }
   static get ROSTER_NOTICE_STAY() { return "当施設は旅館業に基づき営業しているため、ご宿泊者全員の情報入力（氏名・住所・電話番号）をお願いしており、チェックインまでに完了するようお願いします。"; }
@@ -534,7 +535,7 @@ export class BookingStore extends DurableObject {
       "■ キャンセルについて",
       "ご予約の確定後は、下記のキャンセル料を申し受けます。",
       ...BookingStore.STAY_CANCEL_LINES,
-      `キャンセルやご変更は、このメールへの返信、または ${c.CONTACT_EMAIL} までご連絡ください。`, "",
+      `キャンセルやご変更は、このメールへの返信、または公式LINE（${c.CONTACT_LINE}）でご連絡ください。`, "",
       ...this.signature(),
     );
     return { to: b.email, subject: `【KOMA HOUSE】ご宿泊のご予約が確定しました（${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日から${b.nights}泊）`, text: lines.join("\n") };
@@ -554,7 +555,7 @@ export class BookingStore extends DurableObject {
       "■ 入室方法",
       "玄関ドアのスマートロックに暗証番号を入力して解錠し、ご入室ください。",
       "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
-      `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} までご連絡ください。`,
+      `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
       "※ 暗証番号は、チェックインからチェックアウトまで有効です。解錠後、30分ほどで自動的に施錠されます。", "",
       "■ 施設利用案内",
       `${o}/legal/guide/`,
@@ -568,7 +569,7 @@ export class BookingStore extends DurableObject {
     lines.push(
       "■ チェックアウト",
       `${this.dateJa(addDays(b.date, b.nights))} ${c.STAY_CHECKOUT_HOUR}:00までにご退出ください。お帰りの際は、戸締まりと消灯のご確認をお願いします。`, "",
-      `ご不明な点は、このメールへの返信、または ${c.CONTACT_EMAIL} までご連絡ください。`, "",
+      `ご不明な点は、このメールへの返信、または公式LINE（${c.CONTACT_LINE}）でご連絡ください。`, "",
       ...this.signature(),
     );
     return { to: b.email, subject: `【KOMA HOUSE】${dayWord ? `${dayWord}からの` : ""}ご宿泊のご案内（${md}チェックイン）`, text: lines.join("\n") };
@@ -607,7 +608,7 @@ export class BookingStore extends DurableObject {
       "入室方法と玄関の暗証番号は、ご利用日の前日にメールでご案内します。", "",
       "■ キャンセルについて",
       `ご利用日の${c.REFUND_DAYS}日前まで：全額返金／${c.REFUND_DAYS - 1}日前以降：返金はありません`,
-      `キャンセルやご変更は、このメールへの返信、または ${c.CONTACT_EMAIL} までご連絡ください。`, "",
+      `キャンセルやご変更は、このメールへの返信、または公式LINE（${c.CONTACT_LINE}）でご連絡ください。`, "",
       ...this.signature(),
     );
     return { to: b.email, subject: `【KOMA HOUSE】日帰りプランのご予約が確定しました（${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日）`, text: lines.join("\n") };
@@ -628,7 +629,7 @@ export class BookingStore extends DurableObject {
       "■ 入室方法",
       "玄関ドアのスマートロックに暗証番号を入力して解錠し、ご入室ください。",
       "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
-      `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} までご連絡ください。`,
+      `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
       "※ 暗証番号はご利用日のみ有効です。解錠後、30分ほどで自動的に施錠されます。", "",
       "■ 施設利用案内",
       `${o}/legal/guide/`,
@@ -643,7 +644,7 @@ export class BookingStore extends DurableObject {
     lines.push(
       "■ ご退出",
       `${c.END_HOUR}:00までにご退出ください。お帰りの際は、戸締まりと消灯のご確認をお願いします。`, "",
-      `ご不明な点は、このメールへの返信、または ${c.CONTACT_EMAIL} までご連絡ください。`, "",
+      `ご不明な点は、このメールへの返信、または公式LINE（${c.CONTACT_LINE}）でご連絡ください。`, "",
       ...this.signature(),
     );
     return { to: b.email, subject: `【KOMA HOUSE】${dayWord ? `${dayWord}の` : ""}ご利用のご案内（${md}）`, text: lines.join("\n") };
