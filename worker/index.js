@@ -24,6 +24,10 @@
 //   /dayuse/api/stay で空き状況と料金の設定を返し、/dayuse/api/book に kind:"stay" を送ると宿泊として登録する。
 //   日帰りと宿泊は同じ表（bookings）に入れ、互いに重ならないように確認する。
 //   他サイト（AirHost 経由の予約）とは、AirHost の iCal の読み込みと calendar.ics の書き出しで合わせる。
+//
+// グッズ販売（/goods/）の注文もこの API で受ける（/dayuse/api/goods/*）。
+//   注文は orders 表に入れ、予約（bookings）とは別に扱う。決済・完了メール・管理ページの仕組みは予約と共通。
+//   GOODS_OPEN=1 にするまでは一般には販売せず、テスト環境の確認用URL（/goods/?preview）からだけ注文できる。
 import { DurableObject } from "cloudflare:workers";
 
 // ---------------------------------------------------------------- 設定
@@ -58,7 +62,14 @@ const DEFAULTS = {
   STAY_EARLY_DAYS: 14, // 1〜3名は、チェックイン日の14日前から通常料金
   STAY_EARLY_RATE: 20, // それより前に予約するときの割増（%）
   STAY_LONG_OFF: 30, // 連泊の2泊目以降の割引（%）
+  GOODS_PRICE: 5000, // サウナポンチョ 1着（税込）
+  GOODS_SHIPPING: 750, // 1着のみ購入するときの送料（税込）
+  GOODS_FREE_SHIPPING_QTY: 2, // この数量以上の同時購入で送料無料
+  GOODS_MAX_QTY: 10,
 };
+
+// グッズ（いまは1商品）
+const GOODS_ITEM = { id: "poncho", name: "KOMA HOUSE サウナポンチョ", variant: "グレー／フリーサイズ" };
 
 // 宿泊の基本料金（1泊・一棟・税込）。[この人数まで, 料金]
 const STAY_TIERS = [[2, 46000], [3, 69000], [4, 89000], [10, 105000]];
@@ -88,6 +99,11 @@ function config(env) {
   c.FINCODE_BASE = env.FINCODE_API_BASE || (c.FINCODE_ENV === "live" ? "https://api.fincode.jp" : "https://api.test.fincode.jp");
   c.PAY_TYPES = String(env.PAY_TYPES || "Card").split(",").map((s) => s.trim()).filter((s) => ["Card", "Paypay"].includes(s));
   if (!c.PAY_TYPES.length) c.PAY_TYPES = ["Card"];
+  // グッズの決済手段。fincode の決済画面（リダイレクト型）で使えるのはカード・PayPay など。PayPay は fincode で利用申請が通ってから使える
+  c.GOODS_PAY_TYPES = String(env.GOODS_PAY_TYPES || "Card,Paypay").split(",").map((s) => s.trim()).filter((s) => ["Card", "Paypay"].includes(s));
+  if (!c.GOODS_PAY_TYPES.length) c.GOODS_PAY_TYPES = ["Card"];
+  c.GOODS_OPEN = env.GOODS_OPEN === "1" || env.GOODS_OPEN === "true"; // 一般への販売を始めるときに 1 にする
+  c.GOODS_EMAIL = env.GOODS_EMAIL || "contact@koma-house.com"; // グッズの窓口（返信先・控えの宛先）
   c.SITE_ORIGIN = (env.SITE_ORIGIN || "https://koma-house.com").replace(/\/$/, "");
   c.CONTACT_EMAIL = env.CONTACT_EMAIL || "info@koma-house.com"; // 予約関係の窓口
   c.CONTACT_LINE = env.CONTACT_LINE || "https://lin.ee/tYnh42z"; // 公式LINE（お問い合わせはメールまたは公式LINE）
@@ -267,6 +283,18 @@ export class BookingStore extends DurableObject {
       if (have && have.has(name)) continue;
       try { this.sql.exec(`ALTER TABLE bookings ADD COLUMN ${name} ${def}`); } catch (_) { /* すでにある */ }
     }
+    // グッズの注文
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS orders (
+      id TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      item TEXT NOT NULL, qty INTEGER NOT NULL,
+      unit_price INTEGER NOT NULL, shipping INTEGER NOT NULL, amount INTEGER NOT NULL,
+      name TEXT, email TEXT, phone TEXT, zip TEXT, address TEXT, note TEXT,
+      token TEXT NOT NULL, ip_hash TEXT,
+      session_id TEXT, link_url TEXT, pay_type TEXT,
+      created_at INTEGER NOT NULL, expires_at INTEGER, confirmed_at INTEGER, canceled_at INTEGER, shipped_at INTEGER,
+      mail_at INTEGER, mail_attempts INTEGER NOT NULL DEFAULT 0, mail_error TEXT
+    )`);
     // 利用者名簿（予約ごとに、利用者全員の氏名・住所・電話番号）
     this.sql.exec(`CREATE TABLE IF NOT EXISTS guests (
       booking_id TEXT NOT NULL, idx INTEGER NOT NULL,
@@ -302,6 +330,11 @@ export class BookingStore extends DurableObject {
       if (path === "/calendar.ics" && request.method === "GET") return this.handleIcal();
       if (path === "/lock.ics" && request.method === "GET") return this.handleLockIcal(url);
       if (path === "/roster") return await this.handleRoster(url, request);
+      if (path === "/goods" && request.method === "GET") return this.handleGoodsInfo();
+      if (path === "/goods/order" && request.method === "POST") return await this.handleGoodsOrder(request);
+      if (path === "/goods/order" && request.method === "GET") return await this.handleGoodsOrderView(url);
+      if (path === "/goods/return") return await this.handleGoodsReturn(url, false);
+      if (path === "/goods/cancel") return await this.handleGoodsReturn(url, true);
       if (path.startsWith("/admin/")) return await this.handleAdmin(path, request);
       return json({ ok: false, error: "not_found" }, 404);
     } catch (err) {
@@ -335,9 +368,9 @@ export class BookingStore extends DurableObject {
   }
 
   // 決済済みかを fincode に問い合わせる。 'paid' | 'unpaid' | 'unknown'（通信失敗など）
-  async paymentState(b) {
+  async paymentState(b, payTypes = this.cfg.PAY_TYPES) {
     let unknown = false;
-    for (const payType of this.cfg.PAY_TYPES) {
+    for (const payType of payTypes) {
       let r;
       try {
         r = await this.fincode("GET", `/v1/payments/${encodeURIComponent(b.id)}?pay_type=${payType}`);
@@ -395,6 +428,11 @@ export class BookingStore extends DurableObject {
       now, now - 12 * 3600000,
     ).toArray();
     for (const b of rows) await this.reconcile(b);
+    const orders = this.sql.exec(
+      "SELECT * FROM orders WHERE (status='pending' AND expires_at < ?) OR (status IN ('expired','released') AND created_at > ?) ORDER BY created_at DESC LIMIT 20",
+      now, now - 12 * 3600000,
+    ).toArray();
+    for (const o of orders) await this.reconcileOrder(o);
   }
 
   get(id) {
@@ -451,13 +489,13 @@ export class BookingStore extends DurableObject {
   }
 
   // 送信用スクリプト（Google Apps Script）に渡して、info@ から送ってもらう
-  async sendMail({ to, subject, text }) {
+  async sendMail({ to, subject, text, replyTo, bcc }) {
     const c = this.cfg;
     const res = await fetch(this.env.MAIL_WEBHOOK_URL, {
       method: "POST",
       redirect: "follow",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ secret: this.env.MAIL_WEBHOOK_SECRET, to, bcc: c.NOTIFY_EMAIL || undefined, subject, text, name: "KOMA HOUSE", replyTo: c.CONTACT_EMAIL }),
+      body: JSON.stringify({ secret: this.env.MAIL_WEBHOOK_SECRET, to, bcc: (bcc === undefined ? c.NOTIFY_EMAIL : bcc) || undefined, subject, text, name: "KOMA HOUSE", replyTo: replyTo || c.CONTACT_EMAIL }),
     });
     const raw = await res.text();
     let data = null;
@@ -689,6 +727,21 @@ export class BookingStore extends DurableObject {
         }
       }
     }
+    // グッズの注文完了メール
+    if (this.mailReady()) {
+      for (const o of this.sql.exec("SELECT * FROM orders WHERE status='confirmed' AND mail_at IS NULL AND mail_attempts < ? ORDER BY confirmed_at LIMIT 20", MAX_ATTEMPTS).toArray()) {
+        try {
+          await this.sendMail(this.orderMail(o));
+          this.sql.exec("UPDATE orders SET mail_at=?, mail_attempts=0, mail_error=NULL WHERE id=?", Date.now(), o.id);
+        } catch (err) {
+          failed = true;
+          const attempts = (o.mail_attempts || 0) + 1;
+          console.error("order mail failed", o.id, attempts, err);
+          this.sql.exec("UPDATE orders SET mail_attempts=?, mail_error=? WHERE id=?", attempts, String(err && err.message ? err.message : err).slice(0, 300), o.id);
+          if (attempts >= MAX_ATTEMPTS) await this.notify(`【要対応】グッズの注文 ${o.id}（${o.name} 様）への注文完了メールを送れませんでした。管理ページから再送してください。`);
+        }
+      }
+    }
     // 次に起きる時刻: 失敗があればやり直しの時刻、なければ次の前日メールの時刻
     let next = failed ? Date.now() + this.cfg.MAIL_RETRY_MIN * 60000 : null;
     if (this.mailReady()) {
@@ -705,7 +758,8 @@ export class BookingStore extends DurableObject {
     if (!this.mailReady()) return;
     if ((await this.ctx.storage.getAlarm()) !== null) return;
     const n = this.sql.exec("SELECT COUNT(*) AS n FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND mail_attempts < 8 AND (confirm_mail_at IS NULL OR remind_mail_at IS NULL)", todayJst()).one().n;
-    if (n > 0) await this.kick();
+    const m = this.sql.exec("SELECT COUNT(*) AS n FROM orders WHERE status='confirmed' AND mail_at IS NULL AND mail_attempts < 8").one().n;
+    if (n + m > 0) await this.kick();
   }
 
   // ------------------------------------------------------------ 空き状況
@@ -1101,10 +1155,243 @@ export class BookingStore extends DurableObject {
     return new Response(out.map(foldLine).join("\r\n") + "\r\n", { headers: { "content-type": "text/calendar; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex" } });
   }
 
+  // ------------------------------------------------------------ グッズ販売
+  goodsReady() { return Boolean(this.env.FINCODE_SECRET_KEY && this.mailReady()); }
+  goodsQuote(qty) {
+    const c = this.cfg;
+    const items = c.GOODS_PRICE * qty;
+    const shipping = qty >= c.GOODS_FREE_SHIPPING_QTY ? 0 : c.GOODS_SHIPPING;
+    return { items, shipping, total: items + shipping };
+  }
+  getOrder(id) { return this.sql.exec("SELECT * FROM orders WHERE id=?", id).toArray()[0] || null; }
+  orderByToken(url) {
+    const o = this.getOrder(url.searchParams.get("b") || "");
+    if (!o || !safeEqual(o.token, url.searchParams.get("k") || "")) return null;
+    return o;
+  }
+  // テスト環境では、確認用の表示（?preview）のまま画面を行き来できるようにする
+  goodsPage(path, query = "") {
+    const q = [this.cfg.FINCODE_ENV === "test" ? "preview=1" : "", query].filter(Boolean).join("&");
+    return `/goods/${path}${q ? `?${q}` : ""}`;
+  }
+
+  handleGoodsInfo() {
+    const c = this.cfg;
+    return json({
+      ok: true, ready: this.goodsReady(), mode: c.FINCODE_ENV, open: c.GOODS_OPEN,
+      item: { ...GOODS_ITEM, price: c.GOODS_PRICE, shipping: c.GOODS_SHIPPING, freeShippingQty: c.GOODS_FREE_SHIPPING_QTY, maxQty: c.GOODS_MAX_QTY },
+    });
+  }
+
+  async reconcileOrder(o) {
+    const now = Date.now();
+    if (o.status === "confirmed" || o.status === "canceled" || o.status === "failed") return o.status;
+    const pay = await this.paymentState(o, this.cfg.GOODS_PAY_TYPES);
+    if (pay.state === "paid") {
+      this.sql.exec("UPDATE orders SET status='confirmed', confirmed_at=?, pay_type=? WHERE id=? AND status IN ('pending','expired','released')", now, pay.payType, o.id);
+      await this.notify(`【グッズの注文が入りました】${GOODS_ITEM.name} ×${o.qty}／${yen(o.amount)}円\n${o.name} 様\n〒${o.zip} ${o.address}\nTEL ${o.phone}／${o.email}\n注文番号 ${o.id}${o.note ? `\n備考: ${o.note}` : ""}`);
+      await this.kick(); // 注文完了メールを送る（失敗したら自動で再送）
+      return "confirmed";
+    }
+    if (pay.state === "unpaid" && o.status === "pending" && o.expires_at && o.expires_at < now) {
+      this.sql.exec("UPDATE orders SET status='expired' WHERE id=? AND status='pending'", o.id);
+      return "expired";
+    }
+    return o.status;
+  }
+
+  async handleGoodsOrder(request) {
+    const c = this.cfg;
+    if (!this.goodsReady()) return json({ ok: false, error: "not_ready", message: "オンライン販売は現在準備中です。" }, 503);
+    // 一般販売の開始前は、テスト環境でだけ注文を受ける（本番の決済では受けない）
+    if (!c.GOODS_OPEN && c.FINCODE_ENV !== "test") return json({ ok: false, error: "not_open", message: "オンライン販売は現在準備中です。" }, 503);
+    let body;
+    try { body = await request.json(); } catch (_) { return json({ ok: false, error: "bad_request", message: "入力内容を確認してください。" }, 400); }
+
+    const qty = Number(body.qty);
+    const name = String(body.name || "").trim();
+    const email = String(body.email || "").trim();
+    const phone = String(body.phone || "").replace(/[^\d+]/g, "");
+    const zip = String(body.zip || "").replace(/[^\d]/g, "");
+    const address = String(body.address || "").replace(/\s+/g, " ").trim();
+    const note = String(body.note || "").trim().slice(0, 500);
+    const errors = {};
+    if (body.item !== undefined && body.item !== GOODS_ITEM.id) errors.qty = "商品を確認してください。";
+    if (!Number.isInteger(qty) || qty < 1 || qty > c.GOODS_MAX_QTY) errors.qty = `数量は1〜${c.GOODS_MAX_QTY}着でお選びください。`;
+    if (name.length < 1 || name.length > 60) errors.name = "お名前を入力してください。";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) errors.email = "メールアドレスを確認してください。";
+    if (!/^\+?\d{10,15}$/.test(phone)) errors.phone = "電話番号を確認してください。";
+    if (!/^\d{7}$/.test(zip)) errors.zip = "郵便番号を7桁で入力してください。";
+    if (address.length < 5 || address.length > 200) errors.address = "ご住所を入力してください。";
+    if (body.agree !== true) errors.agree = "特定商取引法に基づく表記・プライバシーポリシーへの同意が必要です。";
+    if (Object.keys(errors).length) return json({ ok: false, error: "validation", errors, message: "入力内容を確認してください。" }, 400);
+
+    const quote = this.goodsQuote(qty);
+    // 画面に出ていた金額と違うとき（価格の改定など）は、決済に進めずに知らせる
+    if (body.amount !== undefined && Number(body.amount) !== quote.total) {
+      return json({ ok: false, error: "price_changed", amount: quote.total, message: `金額が更新されました（${yen(quote.total)}円）。内容をご確認のうえ、もう一度お進みください。` }, 409);
+    }
+    await this.sweep(true);
+    // 同じメールアドレスの未決済の注文は、新しい注文に置き換える（やり直しのため）
+    for (const old of this.sql.exec("SELECT * FROM orders WHERE status='pending' AND lower(email)=?", email.toLowerCase()).toArray()) {
+      const st = await this.reconcileOrder(old);
+      if (st === "pending") this.sql.exec("UPDATE orders SET status='released' WHERE id=? AND status='pending'", old.id);
+    }
+    // 同じ接続元からの未決済の注文は同時に3件まで（いたずら対策）
+    const ipHash = (await sha256Hex(`${request.headers.get("cf-connecting-ip") || "unknown"}|koma-goods`)).slice(0, 32);
+    if (this.sql.exec("SELECT COUNT(*) AS n FROM orders WHERE status='pending' AND ip_hash=?", ipHash).one().n >= 3) {
+      return json({ ok: false, error: "too_many", message: "お手続き中のご注文があります。しばらくしてからお試しください。" }, 429);
+    }
+
+    const now = Date.now();
+    const id = `GD${todayJst(now).replace(/-/g, "")}${randomString(10)}`;
+    const token = randomString(32, "0123456789abcdef");
+    const expiresAt = now + c.HOLD_MINUTES * 60000;
+    this.sql.exec(
+      `INSERT INTO orders (id,status,item,qty,unit_price,shipping,amount,name,email,phone,zip,address,note,token,ip_hash,created_at,expires_at)
+       VALUES (?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id, GOODS_ITEM.id, qty, c.GOODS_PRICE, quote.shipping, quote.total, name, email, phone, zip, address, note, token, ipHash, now, expiresAt + 5 * 60000,
+    );
+
+    const q = `b=${id}&k=${token}`;
+    const session = (types) => {
+      const req = {
+        success_url: `${c.SITE_ORIGIN}/dayuse/api/goods/return?${q}`,
+        cancel_url: `${c.SITE_ORIGIN}/dayuse/api/goods/cancel?${q}`,
+        expire: fincodeDateTime(expiresAt),
+        shop_service_name: "KOMA HOUSE GOODS",
+        receiver_mail: email,
+        mail_customer_name: name,
+        guide_mail_send_flag: "0",
+        thanks_mail_send_flag: "1",
+        transaction: {
+          pay_type: types,
+          amount: String(quote.total),
+          order_id: id,
+          client_field_1: `グッズ サウナポンチョ ×${qty}`,
+          client_field_2: name.slice(0, 100),
+          client_field_3: phone,
+        },
+      };
+      if (types.includes("Card")) req.card = { job_code: "CAPTURE", tds_type: "2", tds2_type: "2" };
+      if (types.includes("Paypay")) req.paypay = { job_code: "CAPTURE", order_description: "KOMA HOUSE サウナポンチョ" };
+      return this.fincode("POST", "/v1/sessions", req);
+    };
+    let r;
+    try { r = await session(c.GOODS_PAY_TYPES); } catch (err) { r = { ok: false, status: 0, data: null }; console.error("fincode goods session error", err); }
+    // PayPay などが fincode 側でまだ使えない場合は、カードだけでやり直す
+    if ((!r.ok || !r.data || !r.data.link_url) && c.GOODS_PAY_TYPES.length > 1 && c.GOODS_PAY_TYPES.includes("Card")) {
+      console.error("fincode goods session failed, retrying with Card only", r.status, JSON.stringify(r.data));
+      try { r = await session(["Card"]); } catch (err) { r = { ok: false, status: 0, data: null }; console.error("fincode goods session error", err); }
+    }
+    if (!r.ok || !r.data || !r.data.link_url) {
+      console.error("fincode goods session failed", r.status, JSON.stringify(r.data));
+      this.sql.exec("UPDATE orders SET status='failed' WHERE id=?", id);
+      return json({ ok: false, error: "payment_unavailable", message: "決済画面を開けませんでした。時間をおいてお試しください。" }, 502);
+    }
+    this.sql.exec("UPDATE orders SET session_id=?, link_url=? WHERE id=?", r.data.id || null, r.data.link_url, id);
+    return json({ ok: true, id, redirect: r.data.link_url, amount: quote.total });
+  }
+
+  // fincode の決済画面から戻ってきたとき（完了・中止）
+  async handleGoodsReturn(url, canceled) {
+    const o = this.orderByToken(url);
+    if (!o) return redirect("/goods/");
+    const st = await this.reconcileOrder(o);
+    const q = `b=${o.id}&k=${o.token}`;
+    if (st === "confirmed") return redirect(this.goodsPage("thanks/", q));
+    if (canceled) {
+      if (st === "pending") this.sql.exec("UPDATE orders SET status='released' WHERE id=? AND status='pending'", o.id);
+      return redirect(this.goodsPage("", "pay=canceled"));
+    }
+    return redirect(this.goodsPage("", `pay=pending&${q}`));
+  }
+
+  async handleGoodsOrderView(url) {
+    const found = this.orderByToken(url);
+    if (!found) return json({ ok: false, error: "not_found" }, 404);
+    const st = await this.reconcileOrder(found);
+    const o = this.getOrder(found.id);
+    return json({
+      ok: true,
+      order: {
+        id: o.id, status: st, item: GOODS_ITEM.name, variant: GOODS_ITEM.variant, qty: o.qty,
+        unitPrice: o.unit_price, items: o.unit_price * o.qty, shipping: o.shipping, amount: o.amount,
+        name: o.name, email: o.email, zip: o.zip, address: o.address,
+        resumeUrl: st === "pending" && o.link_url && o.expires_at > Date.now() ? o.link_url : null,
+      },
+    });
+  }
+
+  // 注文完了メール（グッズの窓口 contact@ を返信先・控えの宛先にする）
+  orderMail(o) {
+    const c = this.cfg, site = "https://koma-house.com";
+    const zip = /^\d{7}$/.test(o.zip || "") ? `${o.zip.slice(0, 3)}-${o.zip.slice(3)}` : o.zip || "";
+    const lines = [
+      `${o.name} 様`, "",
+      "このたびは、KOMA HOUSE のオリジナルグッズをご注文いただき、ありがとうございます。",
+      "お支払いの完了を確認し、下記の内容でご注文を承りました。", "",
+      "■ ご注文内容",
+      `注文番号：${o.id}`,
+      `商品：${GOODS_ITEM.name}（${GOODS_ITEM.variant}）`,
+      `数量：${o.qty}着`,
+      `商品代金：${yen(o.unit_price * o.qty)}円`,
+      `送料：${o.shipping ? `${yen(o.shipping)}円` : `0円（${c.GOODS_FREE_SHIPPING_QTY}着以上の同時購入で無料）`}`,
+      `お支払い金額：${yen(o.amount)}円（税込・お支払い済み）`, "",
+      "■ お届け先",
+      `〒${zip}`,
+      o.address,
+      `${o.name} 様`,
+      `TEL ${o.phone}`, "",
+      "■ 発送について",
+      "決済の確認後、7営業日以内に発送いたします。",
+      "天候・交通事情等により、お届けが遅れる場合があります。", "",
+      "■ 返品・交換について",
+      "商品の不良・破損・誤配送があった場合は、商品到着後7日以内にメールにてご連絡ください。良品と交換いたします。",
+      `特定商取引法に基づく表記：${site}/goods/#legal`, "",
+      `ご不明な点は、このメールへの返信、または ${c.GOODS_EMAIL} までご連絡ください。`, "",
+      "――――――――――――",
+      "KOMA HOUSE（運営：IDSM合同会社）",
+      "千葉県木更津市文京2丁目6番6号",
+      c.GOODS_EMAIL,
+      `${site}/goods/`,
+    ];
+    return { to: o.email, subject: `【KOMA HOUSE】ご注文ありがとうございます（注文番号 ${o.id}）`, text: lines.join("\n"), replyTo: c.GOODS_EMAIL, bcc: c.GOODS_EMAIL };
+  }
+
   // ------------------------------------------------------------ 管理
   async handleAdmin(path, request) {
     const auth = request.headers.get("authorization") || "";
     if (!this.env.ADMIN_TOKEN || !safeEqual(auth, `Bearer ${this.env.ADMIN_TOKEN}`)) return json({ ok: false, error: "unauthorized" }, 401);
+    if (path === "/admin/orders" && request.method === "GET") {
+      await this.sweep(true);
+      await this.ensureMailScheduled();
+      const rows = this.sql.exec("SELECT id,status,item,qty,unit_price,shipping,amount,name,email,phone,zip,address,note,pay_type,created_at,confirmed_at,canceled_at,shipped_at,mail_at,mail_attempts,mail_error FROM orders WHERE status IN ('confirmed','pending','canceled') ORDER BY created_at DESC LIMIT 300").toArray();
+      return json({ ok: true, orders: rows, item: GOODS_ITEM, status: { ready: this.goodsReady(), mode: this.cfg.FINCODE_ENV, open: this.cfg.GOODS_OPEN, payTypes: this.cfg.GOODS_PAY_TYPES } });
+    }
+    if (path.startsWith("/admin/orders/") && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch (_) { return json({ ok: false, error: "bad_request" }, 400); }
+      const o = this.getOrder(String(body.id || ""));
+      if (!o) return json({ ok: false, error: "not_found" }, 404);
+      if (path === "/admin/orders/ship") {
+        if (o.status !== "confirmed") return json({ ok: false, error: "not_confirmed", message: "決済が済んだ注文だけ、発送済みにできます。" }, 409);
+        this.sql.exec("UPDATE orders SET shipped_at=? WHERE id=?", body.shipped === false ? null : Date.now(), o.id);
+        return json({ ok: true });
+      }
+      if (path === "/admin/orders/cancel") {
+        // 記録上の取り消し。返金は fincode の管理画面で行う
+        this.sql.exec("UPDATE orders SET status='canceled', canceled_at=? WHERE id=? AND status IN ('confirmed','pending')", Date.now(), o.id);
+        return json({ ok: true });
+      }
+      if (path === "/admin/orders/resend") {
+        if (o.status !== "confirmed") return json({ ok: false, error: "not_confirmed" }, 409);
+        try { await this.sendMail(this.orderMail(o)); } catch (err) { return json({ ok: false, error: "mail_failed", message: `送信できませんでした: ${String(err && err.message ? err.message : err).slice(0, 200)}` }, 502); }
+        this.sql.exec("UPDATE orders SET mail_at=?, mail_attempts=0, mail_error=NULL WHERE id=?", Date.now(), o.id);
+        return json({ ok: true });
+      }
+      return json({ ok: false, error: "not_found" }, 404);
+    }
     if (path === "/admin/bookings" && request.method === "GET") {
       await this.sweep(true);
       await this.ensureMailScheduled();
