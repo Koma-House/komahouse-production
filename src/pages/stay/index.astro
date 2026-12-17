@@ -54,6 +54,13 @@ const sections = [
                                 </td>
                             </tr>
                             <tr>
+                                <th>アーリーチェックイン</th>
+                                <td>
+                                    1時間につき 5,000円（最大2時間・12:00から入室）<br />
+                                    <small>※ 前日にご利用がある日は、お選びいただけません。</small>
+                                </td>
+                            </tr>
+                            <tr>
                                 <th>ペット（犬）の同伴</th>
                                 <td>
                                     1頭につき 1泊 2,000円（体重10kg以上は 3,000円）<br />
@@ -97,7 +104,7 @@ const sections = [
                             <div class="stSummary" id="st-summary" aria-live="polite">
                                 <p class="stSummary_hint" id="st-hint">チェックイン日をお選びください。</p>
                                 <dl class="stSummary_dates js--none" id="st-dates">
-                                    <div><dt>チェックイン</dt><dd><output id="st-in"></output> <small>14:00〜</small></dd></div>
+                                    <div><dt>チェックイン</dt><dd><output id="st-in"></output> <small id="st-in-time">14:00〜</small></dd></div>
                                     <div><dt>チェックアウト</dt><dd><output id="st-out"></output> <small>〜11:00</small></dd></div>
                                     <div><dt>ご宿泊</dt><dd><output id="st-nights"></output></dd></div>
                                 </dl>
@@ -115,6 +122,16 @@ const sections = [
                                             <small class="duForm_hint">人数の変更は、カレンダーの上の「ご宿泊人数」で行えます。</small>
                                             <p class="duForm_error" data-error="guests"></p>
                                             <p class="duForm_error" data-error="date"></p>
+                                        </dd>
+                                    </div>
+                                    <div class="duForm_row">
+                                        <dt><label for="st-early">アーリーチェックイン</label></dt>
+                                        <dd>
+                                            <select id="st-early" name="earlyHours">
+                                                <option value="0">利用しない（14:00から入室）</option>
+                                            </select>
+                                            <small class="duForm_hint js--none" id="st-early-note">前日にご利用があるため、この日程ではアーリーチェックインをお選びいただけません。</small>
+                                            <p class="duForm_error" data-error="earlyHours"></p>
                                         </dd>
                                     </div>
                                     <div class="duForm_row">
