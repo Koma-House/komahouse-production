@@ -38,14 +38,14 @@ export async function dayuse_init() {
   if (!calendar || !form || !booking || !loading) return;
 
   const params = new URLSearchParams(location.search);
-  const contact = `ご予約・お問い合わせは <a href="mailto:info@koma-house.com">info@koma-house.com</a> までご連絡ください。`;
+  const contact = `ご予約・お問い合わせは <a href="mailto:info@koma-house.com">info@koma-house.com</a> または<a href="https://lin.ee/tYnh42z" target="_blank" rel="noopener noreferrer">公式LINE</a>までご連絡ください。`;
 
   // 決済画面から戻ってきたときの案内
   const pay = params.get("pay");
   if (pay === "canceled") {
     showMessage("お支払いを中止しました。ご予約は確定していません。もう一度お手続きいただく場合は、下のカレンダーから日付をお選びください。");
   } else if (pay === "conflict") {
-    showMessage(`お支払いは完了しましたが、ご予約の確定ができませんでした。担当者よりご連絡いたします。お急ぎの場合は <a href="mailto:info@koma-house.com">info@koma-house.com</a> までご連絡ください。`);
+    showMessage(`お支払いは完了しましたが、ご予約の確定ができませんでした。担当者よりご連絡いたします。お急ぎの場合は <a href="mailto:info@koma-house.com">info@koma-house.com</a> または<a href="https://lin.ee/tYnh42z" target="_blank" rel="noopener noreferrer">公式LINE</a>までご連絡ください。`);
   } else if (pay === "pending" && params.get("b") && params.get("k")) {
     try {
       const r = await fetch(`${API}/booking?b=${encodeURIComponent(params.get("b")!)}&k=${encodeURIComponent(params.get("k")!)}`);
