@@ -68,6 +68,16 @@
     <span class="muted">入力済みの利用者全員（氏名・住所・電話番号）が1行ずつ出力されます。</span>
   </div>
 
+  <h2>グッズの注文</h2>
+  <div class="status" id="goods-status"></div>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>注文日時</th><th>状態</th><th>商品・数量</th><th>金額</th><th>お名前</th><th>お届け先・連絡先</th><th>発送</th><th>完了メール</th><th>備考</th><th>注文番号</th><th></th></tr></thead>
+      <tbody id="orders"></tbody>
+    </table>
+  </div>
+  <p class="muted">※「取り消し」は記録上の取り消しです。返金は fincode の管理画面で行ってください。</p>
+
   <h2>手動ブロック</h2>
   <p class="muted">オンライン以外で受けた予約や、メンテナンスの日を塞ぎます（日帰り・宿泊の両方の予約を止めます。AirHost にも前夜・当夜のブロックとして連携されます）。</p>
   <div class="row">
@@ -104,6 +114,7 @@
     call("/bookings").then(function (d) {
       if (!d.ok) { $("msg").textContent = d.httpStatus === 401 ? "合言葉が違うか、ADMIN_TOKEN が未設定です。" : "読み込みに失敗しました。"; return; }
       try { sessionStorage.setItem("du-admin", token); } catch (e) {}
+      loadOrders();
       $("login").classList.add("hide"); $("main").classList.remove("hide");
       var s = d.status;
       $("status").innerHTML =
@@ -139,6 +150,38 @@
       }).join("") || "<tr><td colspan='14' class='muted'>予約はまだありません。</td></tr>";
     }).catch(function () { $("msg").textContent = "通信エラーが発生しました。"; });
   }
+
+  // ---- グッズの注文
+  function loadOrders() {
+    call("/orders").then(function (d) {
+      if (!d.ok) return;
+      var st = d.status || {};
+      $("goods-status").innerHTML = "販売: <b>" + (st.open ? "一般に販売中" : st.mode === "test" ? "準備中（確認用URL /goods/?preview からだけ注文できます）" : "準備中") + "</b>　決済: <b>" + (st.mode === "live" ? "本番" : "テスト環境") + "</b>　決済手段: <b>" + esc((st.payTypes || []).join("・").replace("Card", "カード").replace("Paypay", "PayPay")) + "</b>";
+      var when = function (ms) { if (!ms) return ""; var t = new Date(ms + 9 * 3600000); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + " " + t.getUTCHours() + ":" + ("0" + t.getUTCMinutes()).slice(-2); };
+      var yen = function (n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "円"; };
+      var LB = { confirmed: "決済済み", pending: "決済待ち", canceled: "取り消し" };
+      $("orders").innerHTML = d.orders.map(function (o) {
+        var paid = o.status === "confirmed";
+        var zip = /^\d{7}$/.test(o.zip || "") ? o.zip.slice(0, 3) + "-" + o.zip.slice(3) : (o.zip || "");
+        var mail = !paid ? "" : o.mail_at ? "送信済み<div class='small muted'>" + when(o.mail_at) + "</div>" : (o.mail_error ? "<span class='st-paid_conflict'>未送信</span><div class='small muted'>" + esc(o.mail_error).slice(0, 80) + "</div>" : "送信待ち");
+        return "<tr><td class='num'>" + when(o.created_at) + "</td><td class='st-" + esc(o.status) + "'>" + (LB[o.status] || esc(o.status)) + "</td><td>" + esc((d.item && d.item.name) || o.item) + "<div class='small muted'>" + o.qty + "着</div></td><td class='num'>" + yen(o.amount) + "<div class='small muted'>うち送料 " + yen(o.shipping) + "</div></td><td>" + esc(o.name) + "</td><td>〒" + esc(zip) + " " + esc(o.address) + "<div class='small muted'>" + esc(o.phone) + "　" + esc(o.email) + "</div></td><td>" +
+          (!paid ? "" : o.shipped_at ? "発送済み<div class='small muted'>" + when(o.shipped_at) + "</div><button class='sub' data-order='ship' data-shipped='0' data-id='" + esc(o.id) + "'>未発送に戻す</button>" : "<button class='sub' data-order='ship' data-shipped='1' data-id='" + esc(o.id) + "'>発送済みにする</button>") + "</td><td>" + mail +
+          (paid ? "<div><button class='sub' data-order='resend' data-id='" + esc(o.id) + "'>再送</button></div>" : "") + "</td><td>" + esc(o.note || "") + "</td><td class='num small'>" + esc(o.id) + "</td><td>" +
+          (o.status !== "canceled" ? "<button class='sub' data-order='cancel' data-id='" + esc(o.id) + "'>取り消し</button>" : "") + "</td></tr>";
+      }).join("") || "<tr><td colspan='11' class='muted'>注文はまだありません。</td></tr>";
+    }).catch(function () {});
+  }
+  $("orders").addEventListener("click", function (e) {
+    var t = e.target, act = t && t.getAttribute ? t.getAttribute("data-order") : null;
+    if (!act) return;
+    // 取り消しと再送は、押し間違いを防ぐため2回押して実行する
+    if (act !== "ship" && t.getAttribute("data-armed") !== "1") { t.setAttribute("data-armed", "1"); t.textContent = act === "cancel" ? "もう一度押すと取り消し" : "もう一度押すと送信"; return; }
+    t.disabled = true;
+    call("/orders/" + act, { method: "POST", body: JSON.stringify({ id: t.getAttribute("data-id"), shipped: t.getAttribute("data-shipped") !== "0" }) }).then(function (d) {
+      if (!d.ok) $("msg").textContent = d.message || "処理できませんでした。";
+      loadOrders();
+    });
+  });
 
   $("btn-login").addEventListener("click", function () { token = $("token").value.trim(); load(); });
   $("token").addEventListener("keydown", function (e) { if (e.key === "Enter") { token = $("token").value.trim(); load(); } });
