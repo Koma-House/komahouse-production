@@ -3,24 +3,6 @@
 
 // 宿泊予約ページ（/stay/）。土台は日帰り予約ページ（dayuse.sass）と共通で、ここは宿泊ページだけの部品
 #pageContainer.dayuse.stay
-    .pageHeading
-        margin-bottom: calc(v.$sectionMt * 0.25)
-    .stay_hero
-        margin-bottom: calc(v.$sectionMt * 0.4)
-        border-radius: 4rem
-        overflow: hidden
-        +f.sp
-            margin-bottom: calc(v.$sectionMt * 0.3)
-        img
-            display: block
-            width: 100%
-            height: auto
-            aspect-ratio: 1320 / 560
-            object-fit: cover
-            object-position: center 60%
-            +f.sp
-                aspect-ratio: 390 / 240
-
     // カレンダー
     .duCal_cell
         .duCal_mark.--text
