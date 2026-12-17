@@ -1,10 +1,8 @@
 ---
-import { Image } from "astro:assets";
 import Layout from "../../layouts/Layout.astro";
 import "../../styles/dayuse.sass";
 import "../../styles/stay.sass";
 import { toStayEngine } from "../../const/menu";
-import heroImg from "../../assets/top/gallery/kmhk_104.jpg";
 
 const sections = [
     { id: "rates", index: "1", title: "料金" },
@@ -20,9 +18,6 @@ const sections = [
             <h1>Stay</h1>
             <p>宿泊予約</p>
         </section>
-        <div class="stay_hero">
-            <Image src={heroImg} alt="夕暮れのKOMA HOUSE。庭から見た外観" widths={[780, 1320, 2640]} sizes="(max-width: 768px) 100vw, 1320px" loading="eager" />
-        </div>
         <div class="dayuse_wrapper">
             <div class="dayuse_sections">
 
@@ -46,21 +41,16 @@ const sections = [
                                 </td>
                             </tr>
                             <tr>
-                                <th>金曜・土曜・祝前日</th>
-                                <td>基本料金の1割増し（5〜10名は1.5割増し）</td>
-                            </tr>
-                            <tr>
                                 <th>連泊</th>
                                 <td>
-                                    2泊目から5泊目は、30%オフ<br />
-                                    <small>※ ご予約は最大5泊までです。</small>
+                                    2泊目から7泊目は、30%オフ<br />
+                                    <small>※ ご予約は最大7泊までです。8泊以上のご宿泊をご希望の場合は、メール（<a href="mailto:info@koma-house.com">info@koma-house.com</a>）または<a href="https://lin.ee/tYnh42z" target="_blank" rel="noopener noreferrer">公式LINE</a>でお問い合わせください。</small>
                                 </td>
                             </tr>
                             <tr>
                                 <th>1〜3名でのご予約</th>
                                 <td>
-                                    上記の料金は、チェックイン日の14日前からのご予約に適用します。<br />
-                                    それより前のご予約は、2割増しとなります。
+                                    上記の料金は、チェックイン日の14日前からのご予約に適用します。
                                 </td>
                             </tr>
                             <tr>
@@ -238,7 +228,7 @@ const sections = [
                                 <th>ご利用いただけるもの</th>
                                 <td>
                                     バレルサウナ・水風呂／キッチン・調理器具・食器／BBQセット／プロジェクター／レコードプレーヤー／洗濯機・乾燥機／Wi-Fi／駐車場<br />
-                                    タオル・シーツなどのリネン類、石鹸などの必需品をご用意しています。
+                                    タオル・シーツなどのリネン類をご用意しています。
                                 </td>
                             </tr>
                             <tr>
