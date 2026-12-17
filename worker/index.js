@@ -52,7 +52,7 @@ const DEFAULTS = {
   STAY_CHECKIN_HOUR: 14,
   STAY_CHECKOUT_HOUR: 11,
   STAY_MAX_GUESTS: 10,
-  STAY_MAX_NIGHTS: 5,
+  STAY_MAX_NIGHTS: 7, // 8泊以上はメール・公式LINEで個別に受ける
   STAY_PEAK_RATE: 10, // 金・土・祝前日の割増（%）
   STAY_PEAK_RATE_LARGE: 15, // 同上・5名以上のとき（%）
   STAY_EARLY_DAYS: 14, // 1〜3名は、チェックイン日の14日前から通常料金
