@@ -12,6 +12,9 @@ type StayConfig = {
   earlyDays: number;
   earlyRate: number;
   longOff: number;
+  advanceMinGuests: number;
+  advanceDays: number;
+  advanceOff: number;
   windowDays: number;
   earlyMaxHours: number;
   earlyPerHour: number;
@@ -118,6 +121,7 @@ export async function stay_init() {
   const isEarly = (checkIn: string, g: number) => g <= 3 && diffDays(today, checkIn) > S.earlyDays;
   function quote(checkIn: string, count: number, g: number): Line[] {
     const early = isEarly(checkIn, g);
+    const advance = g >= S.advanceMinGuests && diffDays(today, checkIn) >= S.advanceDays; // 早期割（5名以上・30日以上前）
     const lines: Line[] = [];
     for (let i = 0; i < count; i++) {
       const date = addDays(checkIn, i);
@@ -136,6 +140,10 @@ export async function stay_init() {
       if (early) {
         p = (p * (100 + S.earlyRate)) / 100;
         tags.push(`${S.earlyDays + 1}日以上前のご予約 +${S.earlyRate}%`);
+      }
+      if (advance && !n?.peak) {
+        p = (p * (100 - S.advanceOff)) / 100;
+        tags.push(`早期割 ${S.advanceOff}%オフ`);
       }
       if (i >= 1) {
         p = (p * (100 - S.longOff)) / 100;
