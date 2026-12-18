@@ -63,6 +63,9 @@ const DEFAULTS = {
   STAY_EARLY_DAYS: 14, // 1〜3名は、チェックイン日の14日前から通常料金
   STAY_EARLY_RATE: 20, // それより前に予約するときの割増（%）
   STAY_LONG_OFF: 30, // 連泊の2泊目以降の割引（%）
+  STAY_ADVANCE_MIN_GUESTS: 5, // 早期割は5名以上（5〜10名）だけ
+  STAY_ADVANCE_DAYS: 30, // チェックイン日の30日以上前の予約が対象
+  STAY_ADVANCE_OFF: 15, // 早期割の割引（%）。平日（金・土・祝前日以外）の泊にだけ掛ける
   GOODS_PRICE: 5000, // サウナポンチョ 1着（税込）
   GOODS_SHIPPING: 750, // 1着のみ購入するときの送料（税込）
   GOODS_FREE_SHIPPING_QTY: 2, // この数量以上の同時購入で送料無料
@@ -138,11 +141,13 @@ export function priceFor(ymd, earlyHours, c = DEFAULTS, petsSmall = 0, petsLarge
   return base + earlyHours * c.EARLY_PER_HOUR + petsSmall * c.PET_FEE + petsLarge * c.PET_FEE_LARGE;
 }
 
-// 宿泊料金。1泊ごとに「基本料金（人数）→ 金土祝前日の割増 → ハイシーズン → 早期予約の割増（1〜3名）→ 連泊割引」の順に掛ける。
+// 宿泊料金。1泊ごとに「基本料金（人数）→ 金土祝前日の割増 → ハイシーズン → 早期予約の割増（1〜3名）→ 早期割（5名以上・平日）→ 連泊割引」の順に掛ける。
 export const isStayPeak = (ymd) => dowOf(ymd) === 5 || dowOf(ymd) === 6 || HOLIDAYS.has(addDays(ymd, 1));
 export function stayQuote(checkIn, nights, guests, today, c = DEFAULTS, petsSmall = 0, petsLarge = 0, earlyHours = 0) {
   const base = (STAY_TIERS.find(([max]) => guests <= max) || STAY_TIERS[STAY_TIERS.length - 1])[1];
-  const early = guests <= 3 && Math.round((toUtcMs(checkIn) - toUtcMs(today)) / 86400000) > c.STAY_EARLY_DAYS;
+  const daysAhead = Math.round((toUtcMs(checkIn) - toUtcMs(today)) / 86400000);
+  const early = guests <= 3 && daysAhead > c.STAY_EARLY_DAYS;
+  const advance = guests >= c.STAY_ADVANCE_MIN_GUESTS && daysAhead >= c.STAY_ADVANCE_DAYS; // 早期割の対象になる予約か
   const list = [];
   let room = 0;
   for (let i = 0; i < nights; i++) {
@@ -153,6 +158,7 @@ export function stayQuote(checkIn, nights, guests, today, c = DEFAULTS, petsSmal
     if (peak) p = (p * (100 + (guests >= 5 ? c.STAY_PEAK_RATE_LARGE : c.STAY_PEAK_RATE))) / 100;
     if (season) p = (p * (100 + season.rate)) / 100;
     if (early) p = (p * (100 + c.STAY_EARLY_RATE)) / 100;
+    if (advance && !peak) p = (p * (100 - c.STAY_ADVANCE_OFF)) / 100;
     if (i >= 1) p = (p * (100 - c.STAY_LONG_OFF)) / 100;
     const price = Math.round(p);
     room += price;
@@ -800,6 +806,7 @@ export class BookingStore extends DurableObject {
         earlyMaxHours: c.STAY_EARLY_MAX_HOURS, earlyPerHour: c.EARLY_PER_HOUR,
         tiers: STAY_TIERS, peakRate: c.STAY_PEAK_RATE, peakRateLarge: c.STAY_PEAK_RATE_LARGE,
         earlyDays: c.STAY_EARLY_DAYS, earlyRate: c.STAY_EARLY_RATE, longOff: c.STAY_LONG_OFF, windowDays: c.STAY_WINDOW_DAYS,
+        advanceMinGuests: c.STAY_ADVANCE_MIN_GUESTS, advanceDays: c.STAY_ADVANCE_DAYS, advanceOff: c.STAY_ADVANCE_OFF,
       },
     };
   }
