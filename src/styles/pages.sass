@@ -85,6 +85,35 @@
                     padding: 1.2em 0
             a
                 text-decoration: underline
+            .terms_dl
+                margin-top: 3.4em
+                padding: 1.8em 2em 2em
+                border: v.$border
+                +f.sp
+                    padding: 1.5em 1.3em 1.6em
+                h3
+                    margin-top: 0
+                p
+                    margin-top: 0.6em
+            .terms_dl_buttons
+                display: flex
+                flex-wrap: wrap
+                gap: 0.8em 1em
+                margin-top: 1.4em
+            a.terms_dl_btn
+                display: inline-flex
+                align-items: center
+                justify-content: center
+                padding: 0.9em 1.8em
+                border: 1px solid currentColor
+                text-decoration: none
+                letter-spacing: 0.08em
+                transition: background-color 0.25s, color 0.25s
+                +f.sp
+                    width: 100%
+                &:hover
+                    background-color: v.$black
+                    color: v.$white
     .terms_sections
         .terms_section:first-child
             margin-top: 0rem
