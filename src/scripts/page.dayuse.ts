@@ -435,7 +435,7 @@ export async function dayuseGuests_init() {
       const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ guests: list }) });
       const out = await res.json();
       if (out.ok) {
-        say(out.done ? "ご利用者情報を登録しました。ご協力ありがとうございます。当日お会いできることを、楽しみにしております。" : `ご利用者情報を登録しました（${out.count}名／${out.required}名）。残りの方の情報も、チェックインまでにご入力ください。`);
+        say(out.done ? "ご利用者情報を登録しました。事前チェックインが完了しました。玄関の暗証番号は、メールでお送りします。当日お会いできることを、楽しみにしております。" : `ご利用者情報を登録しました（${out.count}名／${out.required}名）。全員分の入力が完了すると、玄関の暗証番号をお送りします。残りの方の情報も、チェックインまでにご入力ください。`);
         submit.textContent = "修正した内容で登録する";
         submit.disabled = false;
         message.scrollIntoView({ behavior: "smooth", block: "center" });
