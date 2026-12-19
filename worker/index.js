@@ -27,7 +27,12 @@
 //
 // ペット同伴の手続き（ペットの情報・狂犬病予防注射済証の写真）は、利用者名簿と同じページ（/stay/guests/・/dayuse/guests/）で受ける。
 //   送信をもってペット同伴規約への同意とし、送信日時を残す。紙の同意書に記入して写真で出すこともできる。
-//   未提出なら利用日の3日前に催促メールを送り、前日になっても未提出なら事務（STAFF_EMAIL）に知らせる。入室の案内メールは未提出でも送る。
+//   入室の案内メールは未提出でも送る（未提出の注意書きを入れる）。
+//
+// 事前チェックイン（利用者全員の名簿の入力）が完了するまで、玄関の暗証番号は出さない（保健所の指導により名簿は必須）。
+//   RemoteLOCK に渡す予約（lock.ics）は、名簿の入力が完了したものだけ。完了した時点で「事前チェックイン完了メール」を送る。
+//   名簿またはペットの手続きが済んでいない予約には、利用日の5日前と2日前の10時にリマインドを送り、
+//   前日になっても済んでいなければ事務（STAFF_EMAIL）に知らせる。
 //   写真は予約データと同じ場所に保存し、チェックアウトの30日後に自動で削除する。
 //
 // グッズ販売（/goods/）の注文もこの API で受ける（/dayuse/api/goods/*）。
@@ -71,9 +76,10 @@ const DEFAULTS = {
   STAY_ADVANCE_MIN_GUESTS: 5, // 早期割は5名以上（5〜10名）だけ
   STAY_ADVANCE_DAYS: 30, // チェックイン日の30日以上前の予約が対象
   STAY_ADVANCE_OFF: 15, // 早期割の割引（%）。平日（金・土・祝前日以外）の泊にだけ掛ける
-  PET_NUDGE_DAYS: 3, // ペット同伴の手続きが未提出のとき、利用日の3日前に催促メールを送る
-  PET_NUDGE_GAP_HOURS: 12, // 催促の時刻の間際（この時間以内）に確定した予約には、催促を送らない（予約完了メールで案内済みのため）
-  PET_ALERT_GRACE_HOURS: 3, // 前日になっても未提出なら事務に知らせる。直前の予約は、確定から3時間は待つ
+  PRECHECK_REMIND_DAYS_1: 5, // 事前チェックイン（名簿・ペットの手続き）が済んでいないとき、利用日の5日前と
+  PRECHECK_REMIND_DAYS_2: 2, // 2日前の REMIND_HOUR 時にリマインドを送る
+  PRECHECK_REMIND_GAP_HOURS: 12, // リマインドの時刻の間際（この時間以内）や、時刻を過ぎてから確定した予約には、その回は送らない（予約完了メールで案内済みのため）
+  PET_ALERT_GRACE_HOURS: 3, // 前日になっても事前チェックインが済んでいなければ事務に知らせる。直前の予約は、確定から3時間は待つ
   PET_FILE_MAX_BYTES: 1500000, // 証明書の写真1枚の上限（画面側で縮小してから送られる）
   PET_PURGE_DAYS: 30, // 証明書の写真は、チェックアウトの30日後に削除する
   GOODS_PRICE: 5000, // サウナポンチョ 1着（税込）
@@ -328,7 +334,11 @@ export class BookingStore extends DurableObject {
       ["pet_done_at", "INTEGER"], // ペット同伴の手続きを最後に送信した日時（＝規約への同意の記録）
       ["pet_mode", "TEXT"], // 'form'（フォーム入力）または 'paper'（紙の同意書の写真）
       ["pet_nudge_at", "INTEGER"], // 催促メールを送った日時（-1 は「送らないと決めた」）
-      ["pet_alert_at", "INTEGER"], // 未提出を事務に知らせた日時
+      ["pet_alert_at", "INTEGER"], // （旧）未提出を事務に知らせた日時。いまは precheck_alert_at を使う
+      ["precheck_r1_at", "INTEGER"], // 事前チェックインのリマインド1回目（5日前）を送った日時（-1 は「送らないと決めた」）
+      ["precheck_r2_at", "INTEGER"], // 同2回目（2日前）
+      ["precheck_alert_at", "INTEGER"], // 前日になっても済んでいないことを事務に知らせた日時
+      ["checkin_mail_at", "INTEGER"], // 事前チェックイン完了メールを送った日時
     ]) {
       if (have && have.has(name)) continue;
       try { this.sql.exec(`ALTER TABLE bookings ADD COLUMN ${name} ${def}`); } catch (_) { /* すでにある */ }
@@ -636,7 +646,8 @@ export class BookingStore extends DurableObject {
       `キャンセル規定・特定商取引法に基づく表記：${o}/stay/#policy`,
       `施設利用案内：${o}/legal/guide/`, "",
       "■ 入室方法について",
-      "入室方法と玄関の暗証番号は、チェックイン日の前日にメールでご案内します。", "",
+      "玄関の暗証番号は、ご宿泊者全員の情報入力（事前チェックイン）が完了した時点でお送りします。入力が完了するまで、暗証番号は発行されません。",
+      "入室方法は、チェックイン日の前日にもメールでご案内します。", "",
       "■ キャンセルについて",
       "ご予約の確定後は、下記のキャンセル料を申し受けます。",
       ...BookingStore.STAY_CANCEL_LINES,
@@ -657,12 +668,11 @@ export class BookingStore extends DurableObject {
       dayWord ? `${dayWord}は、KOMA HOUSE のチェックイン日です。ご来館をお待ちしております。` : `${md}からのKOMA HOUSE のご宿泊について、ご案内いたします。ご来館をお待ちしております。`, "",
       "■ ご予約内容",
       ...this.summaryLines(b), "",
+      ...this.precheckRemindLines(b, dayWord),
       ...this.petRemindLines(b, dayWord),
       "■ 入室方法",
       "玄関ドアのスマートロックに暗証番号を入力して解錠し、ご入室ください。",
-      "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
-      `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
-      "※ 暗証番号は、チェックインからチェックアウトまで有効です。解錠後、30分ほどで自動的に施錠されます。", "",
+      ...this.pinLines(b),
       "■ 施設利用案内",
       `${o}/legal/guide/`,
       "館内設備の使い方（サウナ・水風呂・BBQなど）を掲載しています。ご来館の前にご一読ください。", "",
@@ -671,7 +681,6 @@ export class BookingStore extends DurableObject {
       "お車は建物裏のスペースにお停めください。路上駐車はご遠慮ください。", "",
     ];
     if (b.roster_done_at) lines.push("■ ご宿泊者情報", "ご入力ありがとうございました。内容の変更は、下記のフォームから行えます。", this.rosterUrl(b), "");
-    else lines.push("■ ご宿泊者情報のご入力がお済みでない場合", BookingStore.ROSTER_NOTICE_STAY, this.rosterUrl(b), "");
     lines.push(
       "■ チェックアウト",
       `${this.dateJa(addDays(b.date, b.nights))} ${c.STAY_CHECKOUT_HOUR}:00までにご退出ください。お帰りの際は、戸締まりと消灯のご確認をお願いします。`, "",
@@ -707,7 +716,8 @@ export class BookingStore extends DurableObject {
       `施設利用案内：${o}/legal/guide/`,
       "※ 施設利用案内には、ご宿泊のお客様向けの内容も含まれます。日帰りプランのご利用時間は上記のとおりで、寝具はご利用いただけません。", "",
       "■ 入室方法について",
-      "入室方法と玄関の暗証番号は、ご利用日の前日にメールでご案内します。", "",
+      "玄関の暗証番号は、ご利用者全員の情報入力（事前チェックイン）が完了した時点でお送りします。入力が完了するまで、暗証番号は発行されません。",
+      "入室方法は、ご利用日の前日にもメールでご案内します。", "",
       "■ キャンセルについて",
       `ご利用日の${c.REFUND_DAYS}日前まで：全額返金／${c.REFUND_DAYS - 1}日前以降：返金はありません`,
       `キャンセルやご変更は、このメールへの返信、または公式LINE（${c.CONTACT_LINE}）でご連絡ください。`, "",
@@ -728,12 +738,11 @@ export class BookingStore extends DurableObject {
       dayWord ? `${dayWord}は、KOMA HOUSE 日帰りプランのご利用日です。ご来館をお待ちしております。` : `${md}のKOMA HOUSE 日帰りプランのご利用について、ご案内いたします。ご来館をお待ちしております。`, "",
       "■ ご予約内容",
       ...this.summaryLines(b), "",
+      ...this.precheckRemindLines(b, dayWord),
       ...this.petRemindLines(b, dayWord),
       "■ 入室方法",
       "玄関ドアのスマートロックに暗証番号を入力して解錠し、ご入室ください。",
-      "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
-      `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
-      "※ 暗証番号はご利用日のみ有効です。解錠後、30分ほどで自動的に施錠されます。", "",
+      ...this.pinLines(b),
       "■ 施設利用案内",
       `${o}/legal/guide/`,
       "館内設備の使い方（サウナ・水風呂・BBQなど）を掲載しています。ご来館の前にご一読ください。",
@@ -743,7 +752,6 @@ export class BookingStore extends DurableObject {
       "お車は建物裏のスペースにお停めください。路上駐車はご遠慮ください。", "",
     ];
     if (b.roster_done_at) lines.push("■ ご利用者情報", "ご入力ありがとうございました。内容の変更は、下記のフォームから行えます。", this.rosterUrl(b), "");
-    else lines.push("■ ご利用者情報のご入力がお済みでない場合", BookingStore.ROSTER_NOTICE, this.rosterUrl(b), "");
     lines.push(
       "■ ご退出",
       `${c.END_HOUR}:00までにご退出ください。お帰りの際は、戸締まりと消灯のご確認をお願いします。`, "",
@@ -759,8 +767,16 @@ export class BookingStore extends DurableObject {
   petCount(b) { return (b.pets_small || 0) + (b.pets_large || 0); }
   checkoutDate(b) { return b.kind === "stay" ? addDays(b.date, b.nights) : b.date; }
   petPurgeDate(b) { return addDays(this.checkoutDate(b), this.cfg.PET_PURGE_DAYS); } // この日になったら写真を消す
-  petNudgeAt(ymd) { return toUtcMs(addDays(ymd, -this.cfg.PET_NUDGE_DAYS)) - JST + this.cfg.REMIND_HOUR * 3600000; }
-  petAlertAt(b) { return Math.max(this.remindAt(b.date), (b.confirmed_at || 0) + this.cfg.PET_ALERT_GRACE_HOURS * 3600000); }
+  precheckRemindAt(ymd, days) { return toUtcMs(addDays(ymd, -days)) - JST + this.cfg.REMIND_HOUR * 3600000; }
+  precheckAlertAt(b) { return Math.max(this.remindAt(b.date), (b.confirmed_at || 0) + this.cfg.PET_ALERT_GRACE_HOURS * 3600000); }
+  // 事前チェックインで、まだ済んでいないもの（"roster"＝名簿、"pets"＝ペットの手続き）
+  precheckMissing(b) {
+    const out = [];
+    if (!b.roster_done_at) out.push("roster");
+    if (this.petCount(b) && !b.pet_done_at) out.push("pets");
+    return out;
+  }
+  whoNoun(b) { return b.kind === "stay" ? "ご宿泊者" : "ご利用者"; }
   dayNoun(b) { return b.kind === "stay" ? "チェックイン日" : "ご利用日"; }
 
   // 予約完了メールに入れる案内
@@ -783,42 +799,104 @@ export class BookingStore extends DurableObject {
       this.rosterUrl(b), "",
     ];
   }
-  // 利用日の数日前に送る催促メール
-  petNudgeMail(b) {
+  // 暗証番号の案内（メールの「入室方法」に入れる）。名簿の入力が完了するまでは、暗証番号を出さない
+  pinLines(b) {
     const c = this.cfg;
+    if (!b.roster_done_at) return [
+      `暗証番号は、${this.whoNoun(b)}全員の情報入力（事前チェックイン）が完了した時点でお送りします。`, "",
+    ];
+    return [
+      "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
+      `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
+      b.kind === "stay" ? "※ 暗証番号は、チェックインからチェックアウトまで有効です。解錠後、30分ほどで自動的に施錠されます。" : "※ 暗証番号はご利用日のみ有効です。解錠後、30分ほどで自動的に施錠されます。", "",
+    ];
+  }
+  // 前日メールの冒頭に入れる注意（名簿の入力が済んでいないとき）
+  precheckRemindLines(b, dayWord) {
+    if (b.roster_done_at) return [];
+    const by = dayWord === "明日" ? "本日中に" : "ご来館までに";
+    return [
+      "■【重要】事前チェックインがお済みでないため、暗証番号をお送りできていません",
+      `${this.whoNoun(b)}全員の情報入力（氏名・住所・電話番号）が完了すると、玄関の暗証番号をお送りします。下記のフォームから、${by}必ずご入力ください。`,
+      "当施設は旅館業に基づき営業しているため、全員の情報入力をお願いしています。",
+      this.rosterUrl(b), "",
+    ];
+  }
+  // 事前チェックインのリマインド（利用日の5日前・2日前）
+  precheckRemindMail(b) {
+    const c = this.cfg;
+    const md = `${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日`;
+    const stay = b.kind === "stay", missing = this.precheckMissing(b);
+    const lines = [
+      `${b.name} 様`, "",
+      `${md}${stay ? "からのご宿泊" : "のご利用"}にあたり、事前チェックインがまだお済みでないため、ご案内いたします。`, "",
+      "■ お済みでないお手続き",
+    ];
+    if (missing.includes("roster")) lines.push(`・${this.whoNoun(b)}全員の情報入力（氏名・住所・電話番号）`);
+    if (missing.includes("pets")) lines.push("・ペット同伴のお手続き（ペットの情報・狂犬病予防注射済証の写真）");
+    lines.push("", "下記のフォームからお手続きください。", this.rosterUrl(b), "");
+    if (missing.includes("roster")) lines.push(
+      `※ 玄関の暗証番号は、${this.whoNoun(b)}全員の情報入力が完了した時点でお送りします。入力が完了するまで、暗証番号は発行されません。`,
+      "※ 当施設は旅館業に基づき営業しているため、全員の情報入力をお願いしています。",
+    );
+    if (missing.includes("pets")) lines.push(
+      `※ ペット同伴のお手続きは、${this.dayNoun(b)}の前日までにお願いします。ご提出を確認できない場合、ペットの同伴をお断りすることがあります（ペット同伴規約 第2条）。`,
+    );
+    lines.push(
+      "",
+      "■ ご予約内容",
+      ...this.summaryLines(b), "",
+      `ご不明な点は、このメールへの返信、または公式LINE（${c.CONTACT_LINE}）でご連絡ください。`, "",
+      ...this.signature(),
+    );
+    return { to: b.email, subject: `【KOMA HOUSE】事前チェックインのお願い（${md}${stay ? "チェックイン" : "ご利用"}）`, text: lines.join("\n") };
+  }
+  // 事前チェックイン完了メール（名簿の入力が完了したときに送る）
+  checkinMail(b) {
+    const c = this.cfg, o = "https://koma-house.com";
     const md = `${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日`;
     const stay = b.kind === "stay";
     const lines = [
       `${b.name} 様`, "",
-      `${md}${stay ? "からのご宿泊" : "のご利用"}にあたり、ペット同伴のお手続きがまだお済みでないため、ご案内いたします。`, "",
-      "■ お手続きの内容",
-      "下記のフォームから、同伴するペットの情報と、狂犬病予防注射済証の写真（1頭ずつ）をご提出ください。",
-      this.rosterUrl(b),
-      `期限：${this.dateJa(addDays(b.date, -1))}（${this.dayNoun(b)}の前日）`,
-      "※ フォームの送信をもって、ペット同伴規約への同意書のご提出に代えます。紙の同意書に記入して、その写真を提出することもできます。",
-      "※ ご提出を確認できない場合、ペットの同伴をお断りすることがあります（ペット同伴規約 第2条）。", "",
-    ];
-    if (!b.roster_done_at) lines.push(`同じページで、${stay ? "ご宿泊者" : "ご利用者"}全員の情報もご入力いただけます。`, "");
-    lines.push(
+      `${this.whoNoun(b)}全員の情報をご入力いただき、ありがとうございます。事前チェックインが完了しました。`, "",
+      "■ 玄関の暗証番号",
+      "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りします。届くまでに、しばらく時間がかかる場合があります。",
+      `${this.dayNoun(b)}の前日になっても届かない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
+      stay ? "※ 暗証番号は、チェックインからチェックアウトまで有効です。" : "※ 暗証番号はご利用日のみ有効です。", "",
       "■ ご予約内容",
       ...this.summaryLines(b), "",
-      `ペット同伴規約：https://koma-house.com/terms-policies/#pet`, "",
+    ];
+    if (this.petCount(b) && !b.pet_done_at) lines.push(
+      "■ ペット同伴のお手続きがお済みでありません",
+      `同伴するペットの情報と、狂犬病予防注射済証の写真（1頭ずつ）を、${this.dayNoun(b)}の前日までに、下記のフォームからご提出ください。`,
+      this.rosterUrl(b), "",
+    );
+    lines.push(
+      "■ 施設利用案内",
+      `${o}/legal/guide/`,
+      "館内設備の使い方（サウナ・水風呂・BBQなど）を掲載しています。ご来館の前にご一読ください。", "",
+      `入室方法と住所・駐車場は、${this.dayNoun(b)}の前日にあらためてメールでご案内します。`,
+      "ご入力いただいた内容の変更は、下記のフォームから行えます。",
+      this.rosterUrl(b), "",
       `ご不明な点は、このメールへの返信、または公式LINE（${c.CONTACT_LINE}）でご連絡ください。`, "",
       ...this.signature(),
     );
-    return { to: b.email, subject: `【KOMA HOUSE】ペット同伴のお手続きのお願い（${md}${stay ? "チェックイン" : "ご利用"}）`, text: lines.join("\n") };
+    return { to: b.email, subject: `【KOMA HOUSE】事前チェックインが完了しました（${md}${stay ? "チェックイン" : "ご利用"}）`, text: lines.join("\n") };
   }
-  // 事務あて：前日になっても未提出
-  petAlertMail(b) {
+  // 事務あて：前日になっても事前チェックインが済んでいない
+  precheckAlertMail(b) {
+    const missing = this.precheckMissing(b);
+    const what = [missing.includes("roster") ? `${this.whoNoun(b).replace("ご", "")}名簿の入力` : "", missing.includes("pets") ? "ペット同伴の手続き（ペットの情報・狂犬病予防注射済証の写真）" : ""].filter(Boolean).join("と、");
     const lines = [
-      `下記のご予約は、${this.dayNoun(b)}の前日になっても、ペット同伴の手続き（ペットの情報・狂犬病予防注射済証の写真）が提出されていません。`,
-      "入室のご案内メールは通常どおり送信しています。お客様へのご連絡をお願いします。", "",
+      `下記のご予約は、${this.dayNoun(b)}の前日になっても、${what}が済んでいません。`,
+      missing.includes("roster") ? "名簿の入力が完了するまで、玄関の暗証番号はお客様に送られません。お客様へのご連絡をお願いします。" : "入室のご案内と暗証番号は通常どおり送信しています。お客様へのご連絡をお願いします。", "",
       ...this.summaryLines(b),
       `お名前：${b.name} 様`, `電話番号：${b.phone || ""}`, `メール：${b.email || ""}`, "",
       `お客様の入力フォーム：${this.rosterUrl(b)}`,
       `管理ページ：${this.cfg.SITE_ORIGIN}/dayuse/admin/`,
     ];
-    return { subject: `【要確認】ペット書類が未提出です（${b.date} ${b.name} 様）`, text: lines.join("\n") };
+    const label = missing.includes("roster") ? (missing.includes("pets") ? "名簿・ペット書類が未提出です" : "名簿が未入力です（暗証番号は未送信）") : "ペット書類が未提出です";
+    return { subject: `【要確認】${label}（${b.date} ${b.name} 様）`, text: lines.join("\n") };
   }
   // 事務あて：提出された
   petSubmittedMail(b) {
@@ -849,9 +927,9 @@ export class BookingStore extends DurableObject {
     }
     return n;
   }
-  // 催促・事務への連絡がまだ残っている予約
-  petPendingRows(today) {
-    return this.sql.exec("SELECT * FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND (pets_small + pets_large) > 0 AND pet_done_at IS NULL AND (pet_nudge_at IS NULL OR pet_alert_at IS NULL) ORDER BY date LIMIT 20", today).toArray();
+  // 事前チェックインが済んでおらず、リマインド・事務への連絡がまだ残っている予約
+  precheckPendingRows(today) {
+    return this.sql.exec("SELECT * FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND (roster_done_at IS NULL OR ((pets_small + pets_large) > 0 AND pet_done_at IS NULL)) AND (precheck_r1_at IS NULL OR precheck_r2_at IS NULL OR precheck_alert_at IS NULL) ORDER BY date LIMIT 30", today).toArray();
   }
 
   // 指定の時刻にメール処理を起こす（すでにもっと早い予定があればそのまま）
@@ -891,29 +969,49 @@ export class BookingStore extends DurableObject {
         }
       }
     }
-    // ペット同伴の手続き：未提出なら数日前に催促し、前日になっても未提出なら事務に知らせる
+    // 事前チェックイン完了メール（名簿の入力が完了した予約に、1回だけ）
     if (this.mailReady()) {
-      for (const row of this.petPendingRows(today)) {
+      for (const row of this.sql.exec("SELECT * FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND mail_attempts < ? AND confirm_mail_at IS NOT NULL AND roster_done_at IS NOT NULL AND checkin_mail_at IS NULL ORDER BY date LIMIT 20", today, MAX_ATTEMPTS).toArray()) {
         try {
-          if (!row.pet_nudge_at) {
-            const at = this.petNudgeAt(row.date);
-            // 前日メール（未提出の注意書き入り）の時刻を過ぎている、または催促の時刻の間際に予約された場合は、催促を送らない
-            if (now >= this.remindAt(row.date) || (row.confirmed_at || 0) > at - this.cfg.PET_NUDGE_GAP_HOURS * 3600000) {
-              this.sql.exec("UPDATE bookings SET pet_nudge_at=-1 WHERE id=?", row.id);
-            } else if (now >= at) {
-              await this.sendMail(this.petNudgeMail(row));
-              this.sql.exec("UPDATE bookings SET pet_nudge_at=? WHERE id=?", Date.now(), row.id);
+          await this.sendMail(this.checkinMail(row));
+          this.sql.exec("UPDATE bookings SET checkin_mail_at=?, mail_attempts=0, mail_error=NULL WHERE id=?", Date.now(), row.id);
+        } catch (err) {
+          failed = true;
+          const attempts = (row.mail_attempts || 0) + 1;
+          console.error("checkin mail failed", row.id, attempts, err);
+          this.sql.exec("UPDATE bookings SET mail_attempts=?, mail_error=? WHERE id=?", attempts, String(err && err.message ? err.message : err).slice(0, 300), row.id);
+        }
+      }
+    }
+    // 事前チェックインが済んでいない予約：5日前と2日前にリマインドし、前日になっても済んでいなければ事務に知らせる
+    if (this.mailReady()) {
+      const c = this.cfg;
+      for (const row of this.precheckPendingRows(today)) {
+        try {
+          for (const [col, days, nextAt] of [
+            ["precheck_r1_at", c.PRECHECK_REMIND_DAYS_1, this.precheckRemindAt(row.date, c.PRECHECK_REMIND_DAYS_2)],
+            ["precheck_r2_at", c.PRECHECK_REMIND_DAYS_2, this.remindAt(row.date)],
+          ]) {
+            if (row[col]) continue;
+            const at = this.precheckRemindAt(row.date, days);
+            if (now < at) continue;
+            // 時刻の間際や過ぎてから確定した予約、次の案内（次のリマインド・前日メール）の時刻をもう過ぎている場合は、この回は送らない
+            if ((row.confirmed_at || 0) > at - c.PRECHECK_REMIND_GAP_HOURS * 3600000 || now >= nextAt) {
+              this.sql.exec(`UPDATE bookings SET ${col}=-1 WHERE id=?`, row.id);
+            } else {
+              await this.sendMail(this.precheckRemindMail(row));
+              this.sql.exec(`UPDATE bookings SET ${col}=? WHERE id=?`, Date.now(), row.id);
             }
           }
-          if (!row.pet_alert_at && now >= this.petAlertAt(row)) {
-            const m = this.petAlertMail(row);
+          if (!row.precheck_alert_at && now >= this.precheckAlertAt(row)) {
+            const m = this.precheckAlertMail(row);
             await this.staffMail(m.subject, m.text);
-            this.sql.exec("UPDATE bookings SET pet_alert_at=? WHERE id=?", Date.now(), row.id);
-            await this.notify(`【要確認】${this.kindJa(row)}予約 ${row.id}（${row.date}・${row.name} 様）のペット書類が未提出です。`);
+            this.sql.exec("UPDATE bookings SET precheck_alert_at=? WHERE id=?", Date.now(), row.id);
+            await this.notify(`【要確認】${this.kindJa(row)}予約 ${row.id}（${row.date}・${row.name} 様）の事前チェックインが済んでいません。`);
           }
         } catch (err) {
           failed = true;
-          console.error("pet mail failed", row.id, err);
+          console.error("precheck mail failed", row.id, err);
         }
       }
     }
@@ -949,9 +1047,10 @@ export class BookingStore extends DurableObject {
       if (next === null || at < next) next = at;
     };
     if (this.mailReady()) {
-      for (const r of this.petPendingRows(today)) {
-        if (!r.pet_nudge_at) sooner(this.petNudgeAt(r.date));
-        if (!r.pet_alert_at) sooner(this.petAlertAt(r));
+      for (const r of this.precheckPendingRows(today)) {
+        if (!r.precheck_r1_at) sooner(this.precheckRemindAt(r.date, this.cfg.PRECHECK_REMIND_DAYS_1));
+        if (!r.precheck_r2_at) sooner(this.precheckRemindAt(r.date, this.cfg.PRECHECK_REMIND_DAYS_2));
+        if (!r.precheck_alert_at) sooner(this.precheckAlertAt(r));
       }
     }
     // 写真の削除（期限の日の午前3時）
@@ -971,7 +1070,8 @@ export class BookingStore extends DurableObject {
     if (!this.mailReady()) { if (cur === null && this.sql.exec("SELECT COUNT(*) AS n FROM pet_files").one().n > 0) await this.kick(); return; }
     const n = this.sql.exec("SELECT COUNT(*) AS n FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND mail_attempts < 8 AND (confirm_mail_at IS NULL OR remind_mail_at IS NULL)", todayJst()).one().n;
     const m = this.sql.exec("SELECT COUNT(*) AS n FROM orders WHERE status='confirmed' AND mail_at IS NULL AND mail_attempts < 8").one().n;
-    const p = this.petPendingRows(todayJst()).length + this.sql.exec("SELECT COUNT(*) AS n FROM pet_files").one().n;
+    const p = this.precheckPendingRows(todayJst()).length + this.sql.exec("SELECT COUNT(*) AS n FROM pet_files").one().n
+      + this.sql.exec("SELECT COUNT(*) AS n FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND mail_attempts < 8 AND confirm_mail_at IS NOT NULL AND roster_done_at IS NOT NULL AND checkin_mail_at IS NULL", todayJst()).one().n;
     if (n + m + p > 0) await this.kick();
   }
 
@@ -1305,6 +1405,8 @@ export class BookingStore extends DurableObject {
       rows.push({ name, address, phone });
     });
     if (Object.keys(errors).length) return json({ ok: false, error: "validation", errors, message: "入力内容をご確認ください。" }, 400);
+    // 事前チェックインが完了したあとは、ご予約の人数分を下回る内容には変えられない（暗証番号を出したあとに名簿が欠けないように）
+    if (b.roster_done_at && rows.length < b.guests) return json({ ok: false, error: "validation", message: `ご予約の人数分（${b.guests}名）の入力が必要です。` }, 400);
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM guests WHERE booking_id=?", b.id);
@@ -1312,6 +1414,7 @@ export class BookingStore extends DurableObject {
       this.sql.exec("UPDATE bookings SET roster_done_at=? WHERE id=?", rows.length >= b.guests ? now : null, b.id);
     });
     const done = rows.length >= b.guests;
+    if (done && !b.roster_done_at) await this.kick(); // 事前チェックイン完了メールを送る
     return json({ ok: true, done, count: rows.length, required: b.guests });
   }
 
@@ -1456,8 +1559,9 @@ export class BookingStore extends DurableObject {
   handleLockIcal(url) {
     if (!safeEqual(url.searchParams.get("k") || "", this.lockFeedKey())) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
     const c = this.cfg;
+    // 名簿の入力（事前チェックイン）が完了した予約だけを渡す。完了するまで、暗証番号は発行されない
     const rows = this.sql.exec(
-      "SELECT id,date,kind,nights,status,early_hours,guests,name,email,created_at,confirmed_at,canceled_at FROM bookings WHERE status IN ('confirmed','canceled') AND confirmed_at IS NOT NULL AND email IS NOT NULL AND email != '' AND date >= ? ORDER BY date",
+      "SELECT id,date,kind,nights,status,early_hours,guests,name,email,created_at,confirmed_at,canceled_at FROM bookings WHERE status IN ('confirmed','canceled') AND confirmed_at IS NOT NULL AND email IS NOT NULL AND email != '' AND roster_done_at IS NOT NULL AND date >= ? ORDER BY date",
       addDays(todayJst(), -10),
     ).toArray();
     const stamp = (ms) => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
@@ -1742,7 +1846,7 @@ export class BookingStore extends DurableObject {
     if (path === "/admin/bookings" && request.method === "GET") {
       await this.sweep(true);
       await this.ensureMailScheduled();
-      const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,pet_done_at,pet_mode,pet_nudge_at,pet_alert_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count,(SELECT COUNT(*) FROM pet_files f WHERE f.booking_id=bookings.id) AS pet_files FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
+      const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,pet_done_at,pet_mode,precheck_r1_at,precheck_r2_at,precheck_alert_at,checkin_mail_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count,(SELECT COUNT(*) FROM pet_files f WHERE f.booking_id=bookings.id) AS pet_files FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
       let airhost = null;
       try { airhost = this.env.AIRHOST_ICAL_URL ? (await this.airhostEvents({ maxAgeMs: 60000 })).filter((e) => e.end >= todayJst()).length : null; } catch (_) { airhost = "error"; }
       return json({ ok: true, bookings: rows, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
@@ -1802,9 +1906,10 @@ export class BookingStore extends DurableObject {
         const b = this.get(String(body.id || ""));
         if (!b || b.status !== "confirmed" || !b.email) return json({ ok: false, error: "not_found", message: "確定済みの予約ではありません。" }, 404);
         if (!this.mailReady()) return json({ ok: false, error: "mail_not_ready", message: "メール送信の設定がまだです。" }, 409);
-        const mail = body.kind === "remind" ? this.remindMail(b) : this.confirmMail(b);
+        if (body.kind === "checkin" && !b.roster_done_at) return json({ ok: false, error: "not_done", message: "名簿の入力が完了していないため、送れません。" }, 409);
+        const mail = body.kind === "remind" ? this.remindMail(b) : body.kind === "checkin" ? this.checkinMail(b) : this.confirmMail(b);
         try { await this.sendMail(mail); } catch (err) { return json({ ok: false, error: "mail_failed", message: `送信できませんでした: ${String(err && err.message ? err.message : err).slice(0, 200)}` }, 502); }
-        this.sql.exec(`UPDATE bookings SET ${body.kind === "remind" ? "remind_mail_at" : "confirm_mail_at"}=?, mail_attempts=0, mail_error=NULL WHERE id=?`, Date.now(), b.id);
+        this.sql.exec(`UPDATE bookings SET ${body.kind === "remind" ? "remind_mail_at" : body.kind === "checkin" ? "checkin_mail_at" : "confirm_mail_at"}=?, mail_attempts=0, mail_error=NULL WHERE id=?`, Date.now(), b.id);
         await this.ensureMailScheduled();
         return json({ ok: true });
       }
