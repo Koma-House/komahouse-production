@@ -99,7 +99,7 @@
   <p><code id="ical-url"></code></p>
 
   <h2>RemoteLOCK に登録するカレンダーURL</h2>
-  <p class="muted">RemoteLOCK クラウドの「システム連携」→「iCalに接続する」で登録します。確定した予約ごとに、<span id="lock-window">当日 9:30〜22:30</span>だけ使える暗証番号が発行され、予約者にメールで届きます。このURLには予約者のお名前とメールアドレスが含まれるため、RemoteLOCK 以外には渡さないでください。</p>
+  <p class="muted">RemoteLOCK クラウドの「システム連携」→「iCalに接続する」で登録します。確定し、利用者名簿の入力（事前チェックイン）が完了した予約ごとに、<span id="lock-window">当日 9:30〜22:30</span>だけ使える暗証番号が発行され、予約者にメールで届きます。このURLには予約者のお名前とメールアドレスが含まれるため、RemoteLOCK 以外には渡さないでください。</p>
   <p><code id="lock-url" style="word-break:break-all"></code></p>
 </div>
 
@@ -152,14 +152,16 @@
         var petText = pets ? "犬" + pets + "頭<div class='small muted'>" + (b.pets_small ? "10kg未満 " + b.pets_small : "") + (b.pets_small && b.pets_large ? "／" : "") + (b.pets_large ? "10kg以上 " + b.pets_large : "") + "</div>" : (isBooking ? "なし" : "");
         // ペット同伴の手続き（ペットの情報・狂犬病予防注射済証の写真）の提出状況
         var petDocs = !pets || !isBooking ? "" :
-          "<div class='small'>書類: " + (b.pet_done_at ? "<span class='ok'>提出済み</span> " + when(b.pet_done_at) + (b.pet_mode === "paper" ? "（紙の同意書）" : "") : "<span class='ng'>未提出</span>" + (b.pet_alert_at ? "（事務に通知済み）" : b.pet_nudge_at > 0 ? "（催促メール送信済み）" : "")) + "</div>" +
+          "<div class='small'>書類: " + (b.pet_done_at ? "<span class='ok'>提出済み</span> " + when(b.pet_done_at) + (b.pet_mode === "paper" ? "（紙の同意書）" : "") : "<span class='ng'>未提出</span>") + "</div>" +
           (b.pet_done_at || b.pet_files ? "<div><button class='sub' data-pets='" + esc(b.id) + "'>書類を見る</button></div>" : "");
         var roster = !isBooking ? "" : (b.roster_done_at ? "<span class='ok'>入力済み</span>" : "<span class='ng'>未入力</span>") + " <span class='small muted'>" + (b.roster_count || 0) + "/" + (b.guests || 0) + "名</span>" + (b.roster_count ? "<div><button class='sub' data-roster='" + esc(b.id) + "'>名簿を見る</button></div>" : "");
         var mail = !isBooking ? "" :
           "<div class='small'>予約完了: " + (b.confirm_mail_at ? "<span class='ok'>送信済み</span> " + when(b.confirm_mail_at) : "<span class='ng'>未送信</span>") + "</div>" +
+          "<div class='small'>事前チェックイン: " + (b.roster_done_at ? "<span class='ok'>完了</span>（完了メール: " + (b.checkin_mail_at ? "送信済み " + when(b.checkin_mail_at) : "送信待ち") + "）" : "<span class='ng'>未完了</span>（暗証番号は未発行）") + "</div>" +
+          (b.precheck_r1_at > 0 || b.precheck_r2_at > 0 || b.precheck_alert_at ? "<div class='small muted'>" + [b.precheck_r1_at > 0 ? "リマインド1回目 " + when(b.precheck_r1_at) : "", b.precheck_r2_at > 0 ? "リマインド2回目 " + when(b.precheck_r2_at) : "", b.precheck_alert_at ? "事務に通知 " + when(b.precheck_alert_at) : ""].filter(Boolean).join("／") + "</div>" : "") +
           "<div class='small'>前日案内: " + (b.remind_mail_at ? "<span class='ok'>送信済み</span> " + when(b.remind_mail_at) : "未送信") + "</div>" +
           (b.mail_error ? "<div class='small ng'>送信エラー（" + (b.mail_attempts || 0) + "回）: " + esc(b.mail_error) + "</div>" : "") +
-          (confirmed ? "<div><button class='sub' data-resend='confirm' data-id='" + esc(b.id) + "'>予約完了を再送</button><button class='sub' data-resend='remind' data-id='" + esc(b.id) + "'>前日案内を送る</button></div>" : "");
+          (confirmed ? "<div><button class='sub' data-resend='confirm' data-id='" + esc(b.id) + "'>予約完了を再送</button><button class='sub' data-resend='remind' data-id='" + esc(b.id) + "'>前日案内を送る</button>" + (b.roster_done_at ? "<button class='sub' data-resend='checkin' data-id='" + esc(b.id) + "'>完了メールを再送</button>" : "") + "</div>" : "");
         return "<tr><td class='num'>" + esc(b.date) + (stay ? "<div class='small muted'>〜" + esc(outDate) + "</div>" : "") + "</td><td class='num'>" + (stay ? "宿泊<div class='small muted'>" + b.nights + "泊</div>" : isBooking ? "日帰り" : "ブロック") + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + (stay ? "IN " + (sc.checkinHour - (b.early_hours || 0)) + ":00" + (b.early_hours ? "（早）" : "") + "<div class='small muted'>OUT " + sc.checkoutHour + ":00</div>" : start + ":00〜22:00") + "</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td>" + petText + petDocs + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone || "") + "<br>" + esc(b.email || "") + (b.address ? "<div class='small'>" + esc(b.address) + "</div>" : "") + "</td><td>" + roster + "</td><td>" + mail + "</td><td>" + esc(b.note || "") + "</td><td class='num small'>" + esc(b.id) + "</td><td>" +
           (b.status === "confirmed" ? "<button class='sub' data-cancel='" + esc(b.id) + "' data-label='" + esc(b.date + " " + (b.name || "")) + "'>キャンセル</button>" : "") +
           (b.status === "canceled" ? "<button class='sub' data-delete='" + esc(b.id) + "'>削除</button>" : "") + "</td></tr>";
