@@ -356,3 +356,76 @@
             font: inherit
             color: v.$black
             cursor: pointer
+    // ペット同伴のお手続き（名簿と同じページ）
+    .duPets
+        fieldset.duPets_mode
+            padding: 1.4em 0 0.4em
+            legend
+                float: left
+                width: 100%
+                font-size: 1.1em
+            .duForm_agree
+                clear: both
+            input[type="radio"]
+                -webkit-appearance: radio
+                appearance: auto
+        .duPets_paper
+            margin-top: 1.2em
+            padding: 1.2em 1.4em 0.4em
+            border: v.$border
+            border-radius: 4rem
+            background-color: rgba(v.$white, 0.5)
+            a
+                text-decoration: underline
+            .duForm_row
+                border-bottom: none
+        .duPets_file
+            display: flex
+            flex-wrap: wrap
+            align-items: center
+            gap: 0.6em 1em
+        .duPets_pick
+            position: relative
+            display: inline-block
+            padding: 0.45em 1.4em 0.55em
+            border: v.$border
+            border-radius: 99rem
+            cursor: pointer
+            input
+                position: absolute
+                inset: 0
+                width: 100%
+                height: 100%
+                opacity: 0
+                cursor: pointer
+            &:focus-within
+                border-color: v.$black
+        .duPets_status
+            font-size: 0.9em
+            opacity: 0.75
+            &.--ok
+                color: #1d6b3a
+                opacity: 1
+            &.--ng
+                flex-basis: 100%
+                color: #a3341f
+                opacity: 1
+        .duPets_thumb
+            height: 64rem
+            width: auto
+            border: v.$border
+            border-radius: 4rem
+            +f.sp
+                height: 56px
+        .duPets_unit
+            display: inline-flex
+            align-items: center
+            gap: 0.5em
+            input[type="text"]
+                width: 7em
+        input:disabled,
+        select:disabled
+            opacity: 0.6
+        .duPets_pick:has(input:disabled)
+            opacity: 0.5
+            cursor: default
