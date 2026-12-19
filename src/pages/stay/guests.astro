@@ -34,6 +34,46 @@ import "../../styles/dayuse.sass";
                         </form>
                     </div>
                 </section>
+                <section class="dayuse_section js--none" id="du-pets">
+                    <h2>ペット同伴のお手続き</h2>
+                    <div class="dayuse_block">
+                        <p>
+                            ペットを同伴されるお客様は、チェックイン日の前日までに、同伴するペットの情報と狂犬病予防注射済証の写真をご提出ください。<br />
+                            このフォームの送信をもって、<a href="/terms-policies/#pet" target="_blank" rel="noopener noreferrer">ペット同伴規約</a>への同意書のご提出に代えます。
+                        </p>
+                        <p class="duNotice js--none" id="du-p-message" role="status"></p>
+                        <form class="duForm duRoster duPets" id="du-p-form" novalidate>
+                            <fieldset class="duPets_mode">
+                                <legend>ご提出の方法</legend>
+                                <label class="duForm_agree --inline"><input type="radio" name="petMode" value="form" checked /><span>このフォームに入力する</span></label>
+                                <label class="duForm_agree --inline"><input type="radio" name="petMode" value="paper" /><span>紙の同意書に記入して、写真で提出する</span></label>
+                            </fieldset>
+                            <div class="duPets_paper js--none" id="du-p-paper">
+                                <p>
+                                    同意書（<a href="/legal/KOMAHOUSE_pet-consent.pdf" target="_blank" rel="noopener noreferrer">PDF</a>／<a href="/legal/KOMAHOUSE_pet-consent.docx" download>Word</a>）に記入・署名のうえ、全体が写るように撮影して添付してください。
+                                </p>
+                                <dl>
+                                    <div class="duForm_row">
+                                        <dt>記入済みの同意書 <small>（必須）</small></dt>
+                                        <dd id="du-p-consent"></dd>
+                                    </div>
+                                </dl>
+                            </div>
+                            <div id="du-p-rows"></div>
+                            <label class="duForm_agree" id="du-p-agree-wrap">
+                                <input type="checkbox" id="du-p-agree" />
+                                <span><a href="/terms-policies/#pet" target="_blank" rel="noopener noreferrer">ペット同伴規約</a>の内容を確認し、同意します。（この送信をもって、同意書への署名に代えます）</span>
+                            </label>
+                            <p class="duForm_error" data-error="form"></p>
+                            <button type="submit" class="mainButton --bg_black --border_black duForm_submit" id="du-p-submit">この内容で提出する</button>
+                            <p class="duForm_note">
+                                写真は、選んだ時点で送信されます。差し替えるときは、もう一度お選びください。<br />
+                                ご提出いただいた写真は、ペット同伴の確認だけに使用し、チェックアウトの30日後に削除します。<br />
+                                提出後も、チェックアウト日までは同じページから修正できます。
+                            </p>
+                        </form>
+                    </div>
+                </section>
                 <section class="dayuse_section js--none" id="du-roster-fallback">
                     <h2>入力ページを表示できませんでした</h2>
                     <div class="dayuse_block">

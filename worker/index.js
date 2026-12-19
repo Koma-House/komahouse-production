@@ -25,6 +25,11 @@
 //   日帰りと宿泊は同じ表（bookings）に入れ、互いに重ならないように確認する。
 //   他サイト（AirHost 経由の予約）とは、AirHost の iCal の読み込みと calendar.ics の書き出しで合わせる。
 //
+// ペット同伴の手続き（ペットの情報・狂犬病予防注射済証の写真）は、利用者名簿と同じページ（/stay/guests/・/dayuse/guests/）で受ける。
+//   送信をもってペット同伴規約への同意とし、送信日時を残す。紙の同意書に記入して写真で出すこともできる。
+//   未提出なら利用日の3日前に催促メールを送り、前日になっても未提出なら事務（STAFF_EMAIL）に知らせる。入室の案内メールは未提出でも送る。
+//   写真は予約データと同じ場所に保存し、チェックアウトの30日後に自動で削除する。
+//
 // グッズ販売（/goods/）の注文もこの API で受ける（/dayuse/api/goods/*）。
 //   注文は orders 表に入れ、予約（bookings）とは別に扱う。決済・完了メール・管理ページの仕組みは予約と共通。
 //   GOODS_OPEN=1 にするまでは一般には販売せず、テスト環境の確認用URL（/goods/?preview）からだけ注文できる。
@@ -66,6 +71,11 @@ const DEFAULTS = {
   STAY_ADVANCE_MIN_GUESTS: 5, // 早期割は5名以上（5〜10名）だけ
   STAY_ADVANCE_DAYS: 30, // チェックイン日の30日以上前の予約が対象
   STAY_ADVANCE_OFF: 15, // 早期割の割引（%）。平日（金・土・祝前日以外）の泊にだけ掛ける
+  PET_NUDGE_DAYS: 3, // ペット同伴の手続きが未提出のとき、利用日の3日前に催促メールを送る
+  PET_NUDGE_GAP_HOURS: 12, // 催促の時刻の間際（この時間以内）に確定した予約には、催促を送らない（予約完了メールで案内済みのため）
+  PET_ALERT_GRACE_HOURS: 3, // 前日になっても未提出なら事務に知らせる。直前の予約は、確定から3時間は待つ
+  PET_FILE_MAX_BYTES: 1500000, // 証明書の写真1枚の上限（画面側で縮小してから送られる）
+  PET_PURGE_DAYS: 30, // 証明書の写真は、チェックアウトの30日後に削除する
   GOODS_PRICE: 5000, // サウナポンチョ 1着（税込）
   GOODS_SHIPPING: 750, // 1着のみ購入するときの送料（税込）
   GOODS_FREE_SHIPPING_QTY: 2, // この数量以上の同時購入で送料無料
@@ -112,6 +122,7 @@ function config(env) {
   c.CONTACT_EMAIL = env.CONTACT_EMAIL || "info@koma-house.com"; // 予約関係の窓口
   c.CONTACT_LINE = env.CONTACT_LINE || "https://lin.ee/tYnh42z"; // 公式LINE（お問い合わせはメールまたは公式LINE）
   c.NOTIFY_EMAIL = env.NOTIFY_EMAIL === undefined ? c.CONTACT_EMAIL : env.NOTIFY_EMAIL; // 自動メールの控え（BCC）。空にすると送らない
+  c.STAFF_EMAIL = env.STAFF_EMAIL || c.CONTACT_EMAIL; // 事務への連絡（ペット書類の提出・未提出など）の宛先
   return c;
 }
 
@@ -252,6 +263,33 @@ async function sha256Hex(s) {
 }
 const ACTIVE = "('pending','confirmed')";
 
+// 画像かどうかを先頭の並びで確かめる（JPEG・PNG・WebP だけ受け付ける）
+const sniffImage = (u8) => {
+  if (u8.length > 3 && u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff) return "image/jpeg";
+  if (u8.length > 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) return "image/png";
+  if (u8.length > 12 && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 && u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) return "image/webp";
+  return null;
+};
+// 本文を上限つきで読む（上限を超えたら途中でやめて null を返す）
+const readLimited = async (request, max) => {
+  if (Number(request.headers.get("content-length") || 0) > max) return null;
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) { try { await reader.cancel(); } catch (_) { /* 何もしない */ } return null; }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) { out.set(c, at); at += c.byteLength; }
+  return out;
+};
+
 // ---------------------------------------------------------------- Durable Object
 export class BookingStore extends DurableObject {
   constructor(ctx, env) {
@@ -287,6 +325,10 @@ export class BookingStore extends DurableObject {
       ["roster_done_at", "INTEGER"],
       ["kind", "TEXT NOT NULL DEFAULT 'dayuse'"], // 'dayuse'（日帰り・手動ブロック）または 'stay'（宿泊。date はチェックイン日）
       ["nights", "INTEGER NOT NULL DEFAULT 0"], // 宿泊の泊数
+      ["pet_done_at", "INTEGER"], // ペット同伴の手続きを最後に送信した日時（＝規約への同意の記録）
+      ["pet_mode", "TEXT"], // 'form'（フォーム入力）または 'paper'（紙の同意書の写真）
+      ["pet_nudge_at", "INTEGER"], // 催促メールを送った日時（-1 は「送らないと決めた」）
+      ["pet_alert_at", "INTEGER"], // 未提出を事務に知らせた日時
     ]) {
       if (have && have.has(name)) continue;
       try { this.sql.exec(`ALTER TABLE bookings ADD COLUMN ${name} ${def}`); } catch (_) { /* すでにある */ }
@@ -309,6 +351,20 @@ export class BookingStore extends DurableObject {
       name TEXT NOT NULL, address TEXT NOT NULL, phone TEXT NOT NULL,
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (booking_id, idx)
+    )`);
+    // ペット同伴の手続き（予約ごとに、同伴するペットの情報）
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS pets (
+      booking_id TEXT NOT NULL, idx INTEGER NOT NULL,
+      name TEXT NOT NULL, breed TEXT NOT NULL, sex TEXT NOT NULL, age TEXT NOT NULL, weight REAL NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (booking_id, idx)
+    )`);
+    // 証明書などの写真。kind: rabies=狂犬病予防注射済証／mixed=混合ワクチンの証明（任意）／consent=紙の同意書（idx は 0）
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS pet_files (
+      booking_id TEXT NOT NULL, idx INTEGER NOT NULL, kind TEXT NOT NULL,
+      mime TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (booking_id, idx, kind)
     )`);
   }
 
@@ -338,6 +394,8 @@ export class BookingStore extends DurableObject {
       if (path === "/calendar.ics" && request.method === "GET") return this.handleIcal();
       if (path === "/lock.ics" && request.method === "GET") return this.handleLockIcal(url);
       if (path === "/roster") return await this.handleRoster(url, request);
+      if (path === "/pets" && request.method === "POST") return await this.handlePets(url, request);
+      if (path === "/pets/file" && request.method === "POST") return await this.handlePetFile(url, request);
       if (path === "/goods" && request.method === "GET") return this.handleGoodsInfo();
       if (path === "/goods/order" && request.method === "POST") return await this.handleGoodsOrder(request);
       if (path === "/goods/order" && request.method === "GET") return await this.handleGoodsOrderView(url);
@@ -511,6 +569,11 @@ export class BookingStore extends DurableObject {
     if (!res.ok || !data || data.ok !== true) throw new Error(`mail relay ${res.status}: ${(data && data.error) || raw.replace(/\s+/g, " ").slice(0, 160)}`);
   }
 
+  // 事務あての連絡メール（控えのBCCは付けない）
+  async staffMail(subject, text) {
+    await this.sendMail({ to: this.cfg.STAFF_EMAIL, subject, text, bcc: "" });
+  }
+
   petsLabel(b) {
     const s = b.pets_small || 0, l = b.pets_large || 0;
     if (!s && !l) return "ペットなし";
@@ -564,11 +627,7 @@ export class BookingStore extends DurableObject {
       "下記のフォームからご入力ください。",
       this.rosterUrl(b), "",
     ];
-    if (hasPets) lines.push(
-      "■ ペット同伴について",
-      "ペット同伴規約をご確認のうえ、同意書などの必要書類を、チェックイン日の前日までにご提出ください。",
-      `${o}/legal/pet-policy/`, "",
-    );
+    if (hasPets) lines.push(...this.petConfirmLines(b));
     lines.push(
       "■ 規約・ご案内",
       `利用規約：${o}/terms-policies/#team`,
@@ -598,6 +657,7 @@ export class BookingStore extends DurableObject {
       dayWord ? `${dayWord}は、KOMA HOUSE のチェックイン日です。ご来館をお待ちしております。` : `${md}からのKOMA HOUSE のご宿泊について、ご案内いたします。ご来館をお待ちしております。`, "",
       "■ ご予約内容",
       ...this.summaryLines(b), "",
+      ...this.petRemindLines(b, dayWord),
       "■ 入室方法",
       "玄関ドアのスマートロックに暗証番号を入力して解錠し、ご入室ください。",
       "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
@@ -638,11 +698,7 @@ export class BookingStore extends DurableObject {
       "下記のフォームから、ご利用者全員の氏名・住所・電話番号をご入力ください。",
       this.rosterUrl(b), "",
     ];
-    if (hasPets) lines.push(
-      "■ ペット同伴について",
-      "ペット同伴規約をご確認のうえ、同意書などの必要書類を、ご利用日の前日までにご提出ください。",
-      `${o}/legal/pet-policy/`, "",
-    );
+    if (hasPets) lines.push(...this.petConfirmLines(b));
     lines.push(
       "■ 規約・ご案内",
       `利用規約：${o}/terms-policies/#team`,
@@ -672,6 +728,7 @@ export class BookingStore extends DurableObject {
       dayWord ? `${dayWord}は、KOMA HOUSE 日帰りプランのご利用日です。ご来館をお待ちしております。` : `${md}のKOMA HOUSE 日帰りプランのご利用について、ご案内いたします。ご来館をお待ちしております。`, "",
       "■ ご予約内容",
       ...this.summaryLines(b), "",
+      ...this.petRemindLines(b, dayWord),
       "■ 入室方法",
       "玄関ドアのスマートロックに暗証番号を入力して解錠し、ご入室ください。",
       "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
@@ -697,6 +754,105 @@ export class BookingStore extends DurableObject {
   }
 
   remindAt(ymd) { return toUtcMs(addDays(ymd, -1)) - JST + this.cfg.REMIND_HOUR * 3600000; }
+
+  // ------------------------------------------------------------ ペット同伴の手続き（メールの文面と予定）
+  petCount(b) { return (b.pets_small || 0) + (b.pets_large || 0); }
+  checkoutDate(b) { return b.kind === "stay" ? addDays(b.date, b.nights) : b.date; }
+  petPurgeDate(b) { return addDays(this.checkoutDate(b), this.cfg.PET_PURGE_DAYS); } // この日になったら写真を消す
+  petNudgeAt(ymd) { return toUtcMs(addDays(ymd, -this.cfg.PET_NUDGE_DAYS)) - JST + this.cfg.REMIND_HOUR * 3600000; }
+  petAlertAt(b) { return Math.max(this.remindAt(b.date), (b.confirmed_at || 0) + this.cfg.PET_ALERT_GRACE_HOURS * 3600000); }
+  dayNoun(b) { return b.kind === "stay" ? "チェックイン日" : "ご利用日"; }
+
+  // 予約完了メールに入れる案内
+  petConfirmLines(b) {
+    return [
+      `■ ペット同伴のお手続き（${this.dayNoun(b)}の前日まで）`,
+      "上記のフォームから、同伴するペットの情報と、狂犬病予防注射済証の写真（1頭ずつ）をご提出ください。",
+      "フォームの送信をもって、ペット同伴規約への同意書のご提出に代えます。紙の同意書に記入して、その写真を提出することもできます。", "",
+    ];
+  }
+  // 前日メールに入れる案内（未提出なら目立つ位置に、提出済みならお礼だけ）
+  petRemindLines(b, dayWord) {
+    if (!this.petCount(b)) return [];
+    if (b.pet_done_at) return ["■ ペット同伴のお手続き", "ご提出ありがとうございました。", ""];
+    const by = dayWord === "明日" ? "本日中に" : dayWord === "本日" ? "ご来館までに" : `${this.dayNoun(b)}の前日までに`;
+    return [
+      "■【重要】ペット同伴のお手続きがお済みでありません",
+      `同伴するペットの情報と、狂犬病予防注射済証の写真（1頭ずつ）を、下記のフォームから${by}ご提出ください。`,
+      "ご提出を確認できない場合、ペットの同伴をお断りすることがあります（ペット同伴規約 第2条）。",
+      this.rosterUrl(b), "",
+    ];
+  }
+  // 利用日の数日前に送る催促メール
+  petNudgeMail(b) {
+    const c = this.cfg;
+    const md = `${+b.date.slice(5, 7)}月${+b.date.slice(8, 10)}日`;
+    const stay = b.kind === "stay";
+    const lines = [
+      `${b.name} 様`, "",
+      `${md}${stay ? "からのご宿泊" : "のご利用"}にあたり、ペット同伴のお手続きがまだお済みでないため、ご案内いたします。`, "",
+      "■ お手続きの内容",
+      "下記のフォームから、同伴するペットの情報と、狂犬病予防注射済証の写真（1頭ずつ）をご提出ください。",
+      this.rosterUrl(b),
+      `期限：${this.dateJa(addDays(b.date, -1))}（${this.dayNoun(b)}の前日）`,
+      "※ フォームの送信をもって、ペット同伴規約への同意書のご提出に代えます。紙の同意書に記入して、その写真を提出することもできます。",
+      "※ ご提出を確認できない場合、ペットの同伴をお断りすることがあります（ペット同伴規約 第2条）。", "",
+    ];
+    if (!b.roster_done_at) lines.push(`同じページで、${stay ? "ご宿泊者" : "ご利用者"}全員の情報もご入力いただけます。`, "");
+    lines.push(
+      "■ ご予約内容",
+      ...this.summaryLines(b), "",
+      `ペット同伴規約：https://koma-house.com/terms-policies/#pet`, "",
+      `ご不明な点は、このメールへの返信、または公式LINE（${c.CONTACT_LINE}）でご連絡ください。`, "",
+      ...this.signature(),
+    );
+    return { to: b.email, subject: `【KOMA HOUSE】ペット同伴のお手続きのお願い（${md}${stay ? "チェックイン" : "ご利用"}）`, text: lines.join("\n") };
+  }
+  // 事務あて：前日になっても未提出
+  petAlertMail(b) {
+    const lines = [
+      `下記のご予約は、${this.dayNoun(b)}の前日になっても、ペット同伴の手続き（ペットの情報・狂犬病予防注射済証の写真）が提出されていません。`,
+      "入室のご案内メールは通常どおり送信しています。お客様へのご連絡をお願いします。", "",
+      ...this.summaryLines(b),
+      `お名前：${b.name} 様`, `電話番号：${b.phone || ""}`, `メール：${b.email || ""}`, "",
+      `お客様の入力フォーム：${this.rosterUrl(b)}`,
+      `管理ページ：${this.cfg.SITE_ORIGIN}/dayuse/admin/`,
+    ];
+    return { subject: `【要確認】ペット書類が未提出です（${b.date} ${b.name} 様）`, text: lines.join("\n") };
+  }
+  // 事務あて：提出された
+  petSubmittedMail(b) {
+    const pets = this.petsOf(b.id), files = this.petFilesOf(b.id);
+    const has = (idx, kind) => files.some((f) => f.idx === idx && f.kind === kind);
+    const n = this.petCount(b);
+    const lines = [
+      "ペット同伴の手続きが提出されました。内容と写真をご確認ください。", "",
+      ...this.summaryLines(b),
+      `お名前：${b.name} 様`, "",
+      `提出方法：${b.pet_mode === "paper" ? "紙の同意書の写真" : "フォーム入力"}`,
+    ];
+    for (let i = 1; i <= n; i++) {
+      const p = pets.find((x) => x.idx === i);
+      lines.push(`${i}頭目：${p ? `${p.name}／${p.breed}／${p.sex}／${p.age}／${p.weight}kg` : "（同意書の写真をご確認ください）"}　狂犬病予防注射済証：${has(i, "rabies") ? "あり" : "なし"}　混合ワクチンの証明：${has(i, "mixed") ? "あり" : "なし"}`);
+    }
+    const heavy = pets.filter((p) => p.weight >= 10).length;
+    if (heavy > (b.pets_large || 0)) lines.push("", `※ 体重10kg以上が${heavy}頭です（ご予約時の申告は${b.pets_large || 0}頭）。料金の差額のご案内が必要か、ご確認ください。`);
+    lines.push("", `写真の確認：${this.cfg.SITE_ORIGIN}/dayuse/admin/ （「ペット」の欄の「書類を見る」）`, `写真は ${this.petPurgeDate(b)} に自動で削除されます。`);
+    return { subject: `【ペット書類の提出】${b.date} ${b.name} 様（予約番号 ${b.id}）`, text: lines.join("\n") };
+  }
+  // 保存の期限を過ぎた写真を消す
+  purgePetFiles(today = todayJst()) {
+    let n = 0;
+    for (const r of this.sql.exec("SELECT DISTINCT booking_id FROM pet_files").toArray()) {
+      const b = this.get(r.booking_id);
+      if (!b || today >= this.petPurgeDate(b)) { this.sql.exec("DELETE FROM pet_files WHERE booking_id=?", r.booking_id); n++; }
+    }
+    return n;
+  }
+  // 催促・事務への連絡がまだ残っている予約
+  petPendingRows(today) {
+    return this.sql.exec("SELECT * FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND (pets_small + pets_large) > 0 AND pet_done_at IS NULL AND (pet_nudge_at IS NULL OR pet_alert_at IS NULL) ORDER BY date LIMIT 20", today).toArray();
+  }
 
   // 指定の時刻にメール処理を起こす（すでにもっと早い予定があればそのまま）
   async kick(atMs = Date.now() + 1000) {
@@ -735,6 +891,34 @@ export class BookingStore extends DurableObject {
         }
       }
     }
+    // ペット同伴の手続き：未提出なら数日前に催促し、前日になっても未提出なら事務に知らせる
+    if (this.mailReady()) {
+      for (const row of this.petPendingRows(today)) {
+        try {
+          if (!row.pet_nudge_at) {
+            const at = this.petNudgeAt(row.date);
+            // 前日メール（未提出の注意書き入り）の時刻を過ぎている、または催促の時刻の間際に予約された場合は、催促を送らない
+            if (now >= this.remindAt(row.date) || (row.confirmed_at || 0) > at - this.cfg.PET_NUDGE_GAP_HOURS * 3600000) {
+              this.sql.exec("UPDATE bookings SET pet_nudge_at=-1 WHERE id=?", row.id);
+            } else if (now >= at) {
+              await this.sendMail(this.petNudgeMail(row));
+              this.sql.exec("UPDATE bookings SET pet_nudge_at=? WHERE id=?", Date.now(), row.id);
+            }
+          }
+          if (!row.pet_alert_at && now >= this.petAlertAt(row)) {
+            const m = this.petAlertMail(row);
+            await this.staffMail(m.subject, m.text);
+            this.sql.exec("UPDATE bookings SET pet_alert_at=? WHERE id=?", Date.now(), row.id);
+            await this.notify(`【要確認】${this.kindJa(row)}予約 ${row.id}（${row.date}・${row.name} 様）のペット書類が未提出です。`);
+          }
+        } catch (err) {
+          failed = true;
+          console.error("pet mail failed", row.id, err);
+        }
+      }
+    }
+    // 証明書の写真は、チェックアウトの PET_PURGE_DAYS 日後に削除する
+    try { this.purgePetFiles(today); } catch (err) { console.error("pet purge failed", err); }
     // グッズの注文完了メール
     if (this.mailReady()) {
       for (const o of this.sql.exec("SELECT * FROM orders WHERE status='confirmed' AND mail_at IS NULL AND mail_attempts < ? ORDER BY confirmed_at LIMIT 20", MAX_ATTEMPTS).toArray()) {
@@ -758,16 +942,37 @@ export class BookingStore extends DurableObject {
         if (next === null || t < next) next = t;
       }
     }
+    // 期限をすでに過ぎている分は、送信に失敗して残ったもの。やり直しの時刻（上の next）に任せる
+    const sooner = (t) => {
+      if (t <= Date.now() && failed) return;
+      const at = Math.max(t, Date.now() + 60000);
+      if (next === null || at < next) next = at;
+    };
+    if (this.mailReady()) {
+      for (const r of this.petPendingRows(today)) {
+        if (!r.pet_nudge_at) sooner(this.petNudgeAt(r.date));
+        if (!r.pet_alert_at) sooner(this.petAlertAt(r));
+      }
+    }
+    // 写真の削除（期限の日の午前3時）
+    for (const r of this.sql.exec("SELECT DISTINCT booking_id FROM pet_files").toArray()) {
+      const b = this.get(r.booking_id);
+      if (b) sooner(toUtcMs(this.petPurgeDate(b)) - JST + 3 * 3600000);
+    }
     if (next !== null) await this.ctx.storage.setAlarm(next);
   }
 
   // 送信待ちが残っているのに予定がないとき（設定を入れた直後など）に、処理を起こす
   async ensureMailScheduled() {
-    if (!this.mailReady()) return;
-    if ((await this.ctx.storage.getAlarm()) !== null) return;
+    // 近いうちに起きる予定があれば、そのときに処理される。遠い予定（写真の削除だけ）しかないときは、送信待ちがないか確かめ直す
+    const cur = await this.ctx.storage.getAlarm();
+    if (cur !== null && cur - Date.now() < 26 * 3600000) return;
+    // 写真の削除は、メールの設定がなくても行う
+    if (!this.mailReady()) { if (cur === null && this.sql.exec("SELECT COUNT(*) AS n FROM pet_files").one().n > 0) await this.kick(); return; }
     const n = this.sql.exec("SELECT COUNT(*) AS n FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND mail_attempts < 8 AND (confirm_mail_at IS NULL OR remind_mail_at IS NULL)", todayJst()).one().n;
     const m = this.sql.exec("SELECT COUNT(*) AS n FROM orders WHERE status='confirmed' AND mail_at IS NULL AND mail_attempts < 8").one().n;
-    if (n + m > 0) await this.kick();
+    const p = this.petPendingRows(todayJst()).length + this.sql.exec("SELECT COUNT(*) AS n FROM pet_files").one().n;
+    if (n + m + p > 0) await this.kick();
   }
 
   // ------------------------------------------------------------ 空き状況
@@ -1041,6 +1246,7 @@ export class BookingStore extends DurableObject {
         kind: b.kind, nights: b.nights, ...this.whenLabels(b),
         earlyHours: b.early_hours, guests: b.guests, name: b.name, email: b.email, amount: b.amount,
         pets: this.petsLabel(b).replace("ペットなし", "なし"), rosterDone: Boolean(b.roster_done_at),
+        petRequired: this.petCount(b) > 0, petDone: Boolean(b.pet_done_at),
         resumeUrl: st === "pending" && b.expires_at > Date.now() ? b.link_url : null,
       },
       config: this.publicConfig(),
@@ -1077,6 +1283,7 @@ export class BookingStore extends DurableObject {
         booking: { id: b.id, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR, kind: b.kind, nights: b.nights, ...this.whenLabels(b), guests: b.guests, name: b.name, address: b.address || "", phone: b.phone || "" },
         guests: this.rosterOf(b.id).map((g) => ({ name: g.name, address: g.address, phone: g.phone })),
         done: Boolean(this.get(b.id).roster_done_at), maxGuests,
+        pet: this.petState(this.get(b.id)),
       });
     }
     if (request.method !== "POST") return json({ ok: false, error: "not_found" }, 404);
@@ -1106,6 +1313,117 @@ export class BookingStore extends DurableObject {
     });
     const done = rows.length >= b.guests;
     return json({ ok: true, done, count: rows.length, required: b.guests });
+  }
+
+  // ------------------------------------------------------------ ペット同伴の手続き
+  petsOf(id) {
+    return this.sql.exec("SELECT idx,name,breed,sex,age,weight,updated_at FROM pets WHERE booking_id=? ORDER BY idx", id).toArray();
+  }
+  petFilesOf(id) {
+    return this.sql.exec("SELECT idx,kind,mime,size,created_at FROM pet_files WHERE booking_id=? ORDER BY idx,kind", id).toArray();
+  }
+  // 入力ページに返す、いまの提出状況（ペットなしの予約は null）
+  petState(b) {
+    const n = this.petCount(b);
+    if (!n) return null;
+    const pets = this.petsOf(b.id), files = this.petFilesOf(b.id);
+    const has = (idx, kind) => files.some((f) => f.idx === idx && f.kind === kind);
+    const list = [];
+    for (let i = 1; i <= n; i++) {
+      const p = pets.find((x) => x.idx === i);
+      list.push({ name: p ? p.name : "", breed: p ? p.breed : "", sex: p ? p.sex : "", age: p ? p.age : "", weight: p ? p.weight : null, rabies: has(i, "rabies"), mixed: has(i, "mixed") });
+    }
+    return {
+      required: n, small: b.pets_small || 0, large: b.pets_large || 0,
+      mode: b.pet_mode === "paper" ? "paper" : "form", pets: list, consent: has(0, "consent"),
+      done: Boolean(b.pet_done_at), doneAt: b.pet_done_at || null,
+      maxBytes: this.cfg.PET_FILE_MAX_BYTES, purgeDays: this.cfg.PET_PURGE_DAYS,
+    };
+  }
+  // 予約番号＋鍵の確認と、受け付けられる状態かどうかの確認（だめなら返すレスポンスを res に入れる）
+  async petGate(url) {
+    const b = this.findByToken(url);
+    if (!b) return { res: json({ ok: false, error: "not_found", message: "ご予約が見つかりません。メールに記載のURLをご確認ください。" }, 404) };
+    const st = await this.reconcile(b);
+    if (st !== "confirmed") return { res: json({ ok: false, error: "not_confirmed", message: "このご予約は確定していないか、キャンセルされています。" }, 409) };
+    const n = this.petCount(b);
+    if (!n) return { res: json({ ok: false, error: "no_pets", message: "このご予約には、ペットの同伴が登録されていません。" }, 409) };
+    if (this.checkoutDate(b) < todayJst()) return { res: json({ ok: false, error: "closed", message: "ご利用日を過ぎたため、変更できません。" }, 403) };
+    return { b, n };
+  }
+
+  // 写真を1枚受け取る（画面側で縮小した画像を、本文でそのまま受ける）。同じ欄にもう一度送ると差し替えになる
+  async handlePetFile(url, request) {
+    const gate = await this.petGate(url);
+    if (gate.res) return gate.res;
+    const { b, n } = gate;
+    const kind = url.searchParams.get("type") || "";
+    const idx = Number(url.searchParams.get("idx") || 0);
+    const idxOk = Number.isInteger(idx) && (kind === "consent" ? idx === 0 : idx >= 1 && idx <= n);
+    if (!["rabies", "mixed", "consent"].includes(kind) || !idxOk) return json({ ok: false, error: "bad_request", message: "写真の送信先が正しくありません。ページを開き直してお試しください。" }, 400);
+    const max = this.cfg.PET_FILE_MAX_BYTES;
+    const buf = await readLimited(request, max);
+    if (buf === null) return json({ ok: false, error: "too_large", message: "写真のサイズが大きすぎます。別の写真でお試しください。" }, 413);
+    const mime = sniffImage(buf);
+    if (!mime) return json({ ok: false, error: "bad_image", message: "写真（JPEG・PNG）をお選びください。" }, 400);
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO pet_files (booking_id,idx,kind,mime,size,data,created_at) VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(booking_id,idx,kind) DO UPDATE SET mime=excluded.mime, size=excluded.size, data=excluded.data, created_at=excluded.created_at`,
+      b.id, idx, kind, mime, buf.byteLength, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength), now,
+    );
+    await this.ensureMailScheduled(); // 写真の削除の予定を入れる
+    return json({ ok: true, kind, idx, size: buf.byteLength });
+  }
+
+  // ペットの情報を受け取り、手続きを「提出済み」にする（送信＝ペット同伴規約への同意）
+  async handlePets(url, request) {
+    const gate = await this.petGate(url);
+    if (gate.res) return gate.res;
+    const { b, n } = gate;
+    let body;
+    try { body = await request.json(); } catch (_) { return json({ ok: false, error: "bad_request", message: "入力内容を確認してください。" }, 400); }
+    const mode = body.mode === "paper" ? "paper" : "form";
+    const files = this.petFilesOf(b.id);
+    const has = (idx, kind) => files.some((f) => f.idx === idx && f.kind === kind);
+    const clean = (v, max) => String(v == null ? "" : v).replace(/\s+/g, " ").trim().slice(0, max);
+    const rows = [], errors = {};
+    for (let i = 1; i <= n; i++) {
+      const e = [];
+      if (mode === "form") {
+        const p = (Array.isArray(body.pets) && body.pets[i - 1]) || {};
+        const name = clean(p.name, 40), breed = clean(p.breed, 40), age = clean(p.age, 20);
+        const sex = p.sex === "オス" || p.sex === "メス" ? p.sex : "";
+        const weight = Math.round(Number(String(p.weight == null ? "" : p.weight).replace(",", ".")) * 10) / 10;
+        if (!name) e.push("お名前");
+        if (!breed) e.push("犬種");
+        if (!sex) e.push("性別");
+        if (!age) e.push("年齢");
+        if (!(weight > 0 && weight <= 120)) e.push("体重");
+        rows.push({ name, breed, sex, age, weight });
+      }
+      if (!has(i, "rabies")) e.push("狂犬病予防注射済証の写真");
+      if (e.length) errors[i - 1] = `${e.join("・")}をご確認ください。`;
+    }
+    let formError = "";
+    if (mode === "paper" && !has(0, "consent")) formError = "記入済みの同意書の写真を添付してください。";
+    else if (mode === "form" && body.agree !== true) formError = "ペット同伴規約への同意が必要です。";
+    if (Object.keys(errors).length || formError) return json({ ok: false, error: "validation", errors, formError, message: [Object.keys(errors).length ? "入力内容をご確認ください。" : "", formError].filter(Boolean).join(" ") }, 400);
+    const now = Date.now(), first = !b.pet_done_at;
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM pets WHERE booking_id=?", b.id);
+      rows.forEach((p, i) => this.sql.exec("INSERT INTO pets (booking_id,idx,name,breed,sex,age,weight,updated_at) VALUES (?,?,?,?,?,?,?,?)", b.id, i + 1, p.name, p.breed, p.sex, p.age, p.weight, now));
+      this.sql.exec("UPDATE bookings SET pet_done_at=?, pet_mode=? WHERE id=?", now, mode, b.id);
+    });
+    if (first) {
+      // 事務に知らせる（送れなくても、お客様の提出は受け付ける）
+      const fresh = this.get(b.id);
+      try {
+        if (this.mailReady()) { const m = this.petSubmittedMail(fresh); await this.staffMail(m.subject, m.text); }
+      } catch (err) { console.error("pet submitted mail failed", b.id, err); }
+      await this.notify(`【ペット書類の提出】${this.kindJa(fresh)}予約 ${fresh.id}（${fresh.date}・${fresh.name} 様）`);
+    }
+    return json({ ok: true, done: true, doneAt: now });
   }
 
   // ------------------------------------------------------------ AirHost 取り込み用 iCal
@@ -1414,7 +1732,7 @@ export class BookingStore extends DurableObject {
     if (path === "/admin/bookings" && request.method === "GET") {
       await this.sweep(true);
       await this.ensureMailScheduled();
-      const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
+      const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,pet_done_at,pet_mode,pet_nudge_at,pet_alert_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count,(SELECT COUNT(*) FROM pet_files f WHERE f.booking_id=bookings.id) AS pet_files FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
       let airhost = null;
       try { airhost = this.env.AIRHOST_ICAL_URL ? (await this.airhostEvents({ maxAgeMs: 60000 })).filter((e) => e.end >= todayJst()).length : null; } catch (_) { airhost = "error"; }
       return json({ ok: true, bookings: rows, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
@@ -1423,6 +1741,17 @@ export class BookingStore extends DurableObject {
       const b = this.get(new URL(request.url).searchParams.get("id") || "");
       if (!b) return json({ ok: false, error: "not_found" }, 404);
       return json({ ok: true, id: b.id, required: b.guests, guests: this.rosterOf(b.id) });
+    }
+    if (path === "/admin/pets" && request.method === "GET") {
+      const b = this.get(new URL(request.url).searchParams.get("id") || "");
+      if (!b) return json({ ok: false, error: "not_found" }, 404);
+      return json({ ok: true, id: b.id, state: this.petState(b), files: this.petFilesOf(b.id), purgeDate: this.petPurgeDate(b), purgeDays: this.cfg.PET_PURGE_DAYS });
+    }
+    if (path === "/admin/pet-file" && request.method === "GET") {
+      const q = new URL(request.url).searchParams;
+      const row = this.sql.exec("SELECT mime,data FROM pet_files WHERE booking_id=? AND idx=? AND kind=?", q.get("id") || "", Number(q.get("idx") || 0), q.get("type") || "").toArray()[0];
+      if (!row) return json({ ok: false, error: "not_found" }, 404);
+      return new Response(row.data, { headers: { "content-type": row.mime, "cache-control": "no-store", "x-content-type-options": "nosniff", "content-disposition": "inline" } });
     }
     if (path === "/admin/roster.csv" && request.method === "GET") {
       // 表計算ソフトで開いたときに数式として動かないよう、記号で始まる値には ' を付ける

@@ -264,6 +264,7 @@ export async function dayuseThanks_init() {
       roster.href = `/${bk.kind === "stay" ? "stay" : "dayuse"}/guests/?b=${encodeURIComponent(b)}&k=${encodeURIComponent(k)}`;
       if (bk.rosterDone) roster.textContent = "ご利用者情報を確認・修正する";
     }
+    if (bk.petRequired && !bk.petDone) $("du-t-pet")?.classList.remove("js--none");
     set("du-t-name", `${bk.name} 様`);
     set("du-t-amount", `${yen(bk.amount)}（税込）`);
     set("du-t-email", bk.email);
@@ -409,6 +410,7 @@ export async function dayuseGuests_init() {
     submit.textContent = "修正した内容で登録する";
   }
   box.classList.remove("js--none");
+  if (data.pet) pets_init(data.pet as PetState, { b, k, editable: Boolean(data.editable), stay: bk.kind === "stay" });
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -444,6 +446,235 @@ export async function dayuseGuests_init() {
         if (fs) fs.querySelector<HTMLElement>("[data-row-error]")!.textContent = String(text);
       });
       formErr.textContent = out.message ?? "登録できませんでした。時間をおいてお試しください。";
+    } catch {
+      formErr.textContent = "通信エラーが発生しました。時間をおいてお試しください。";
+    }
+    submit.disabled = false;
+    submit.textContent = label;
+  });
+}
+
+// ---------------------------------------------------------------- ペット同伴のお手続き（名簿と同じページ）
+type PetInfo = { name: string; breed: string; sex: string; age: string; weight: number | null; rabies: boolean; mixed: boolean };
+type PetState = { required: number; small: number; large: number; mode: "form" | "paper"; pets: PetInfo[]; consent: boolean; done: boolean; doneAt: number | null; maxBytes: number; purgeDays: number };
+
+// 写真を縮小して JPEG にする（長辺 1800px まで。上限を超えるときは、画質と大きさを順に下げる）
+async function shrinkPhoto(file: File, maxBytes: number): Promise<Blob> {
+  const src = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    await new Promise<void>((ok, ng) => {
+      img.onload = () => ok();
+      img.onerror = () => ng(new Error("decode"));
+      img.src = src;
+    });
+    const w = img.naturalWidth, h = img.naturalHeight;
+    if (!w || !h) throw new Error("decode");
+    for (const [side, quality] of [[1800, 0.82], [1800, 0.68], [1400, 0.7], [1100, 0.65]]) {
+      const scale = Math.min(1, side / Math.max(w, h));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("decode");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/jpeg", quality));
+      if (blob && blob.size <= maxBytes) return blob;
+    }
+    throw new Error("too_large");
+  } finally {
+    URL.revokeObjectURL(src);
+  }
+}
+
+function pets_init(state: PetState, ctx: { b: string | null; k: string | null; editable: boolean; stay: boolean }) {
+  const box = $("du-pets");
+  const form = $<HTMLFormElement>("du-p-form");
+  const rowsEl = $("du-p-rows");
+  const paper = $("du-p-paper");
+  const consentCell = $("du-p-consent");
+  const agree = $<HTMLInputElement>("du-p-agree");
+  const agreeWrap = $("du-p-agree-wrap");
+  const submit = $<HTMLButtonElement>("du-p-submit");
+  const message = $("du-p-message");
+  if (!box || !form || !rowsEl || !paper || !consentCell || !agree || !agreeWrap || !submit || !message) return;
+  const q = `b=${encodeURIComponent(ctx.b ?? "")}&k=${encodeURIComponent(ctx.k ?? "")}`;
+  const say = (text: string) => { message.textContent = text; message.classList.toggle("js--none", !text); };
+  let uploading = 0;
+
+  // 写真を選ぶ欄。選んだらすぐ縮小して送信し、結果をその場に表示する
+  function photoField(kind: "rabies" | "mixed" | "consent", idx: number, has: boolean, label: string) {
+    const wrap = document.createElement("div");
+    wrap.className = "duPets_file";
+    wrap.dataset.has = has ? "1" : "";
+    const pick = document.createElement("label");
+    pick.className = "duPets_pick";
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/*";
+    input.setAttribute("aria-label", `${label}の写真を選ぶ`);
+    const text = document.createElement("span");
+    text.textContent = has ? "写真を選び直す" : "写真を選ぶ";
+    pick.append(input, text);
+    const status = document.createElement("span");
+    status.className = "duPets_status";
+    status.setAttribute("role", "status");
+    const setStatus = (t: string, cls = "") => { status.textContent = t; status.className = `duPets_status${cls ? ` --${cls}` : ""}`; };
+    setStatus(has ? "提出済み" : "未提出", has ? "ok" : "");
+    const thumb = document.createElement("img");
+    thumb.className = "duPets_thumb js--none";
+    thumb.alt = "";
+    wrap.append(pick, status, thumb);
+    input.addEventListener("change", async () => {
+      const file = input.files && input.files[0];
+      input.value = "";
+      if (!file) return;
+      uploading++;
+      setStatus("送信しています…");
+      try {
+        const blob = await shrinkPhoto(file, state.maxBytes);
+        const res = await fetch(`${API}/pets/file?${q}&idx=${idx}&type=${kind}`, { method: "POST", headers: { "content-type": "image/jpeg" }, body: blob });
+        const out = await res.json();
+        if (!out.ok) throw new Error(out.message || "send");
+        wrap.dataset.has = "1";
+        text.textContent = "写真を選び直す";
+        setStatus("送信しました", "ok");
+        if (thumb.src) URL.revokeObjectURL(thumb.src);
+        thumb.src = URL.createObjectURL(blob);
+        thumb.classList.remove("js--none");
+      } catch (err) {
+        const code = err instanceof Error ? err.message : "";
+        setStatus(
+          code === "decode" ? "この写真を読み込めませんでした。JPEG または PNG の写真をお選びください。"
+            : code === "too_large" ? "写真のサイズが大きすぎます。別の写真でお試しください。"
+            : code && code !== "send" && code !== "Failed to fetch" ? code
+            : "送信できませんでした。通信環境をご確認のうえ、もう一度お選びください。",
+          "ng",
+        );
+      } finally {
+        uploading--;
+      }
+    });
+    return wrap;
+  }
+
+  const blocks: HTMLFieldSetElement[] = [];
+  state.pets.forEach((p, i) => {
+    const fs = document.createElement("fieldset");
+    fs.className = "duRoster_person";
+    const legend = document.createElement("legend");
+    legend.textContent = state.required > 1 ? `ペット ${i + 1}` : "同伴するペット";
+    fs.appendChild(legend);
+    const dl = document.createElement("dl");
+    const row = (label: string, control: HTMLElement, info: boolean, note = "") => {
+      const div = document.createElement("div");
+      div.className = "duForm_row";
+      if (info) div.dataset.info = "1";
+      const dt = document.createElement("dt");
+      if (control instanceof HTMLInputElement || control instanceof HTMLSelectElement) {
+        const lab = document.createElement("label");
+        lab.htmlFor = control.id;
+        lab.textContent = label;
+        dt.appendChild(lab);
+      } else dt.textContent = label;
+      if (note) { const sm = document.createElement("small"); sm.textContent = ` ${note}`; dt.appendChild(sm); }
+      const dd = document.createElement("dd");
+      dd.appendChild(control);
+      div.append(dt, dd);
+      return div;
+    };
+    const input = (name: string, type: string, max: number, value: string, placeholder = "") => {
+      const el = document.createElement("input");
+      Object.assign(el, { id: `du-p-${name}-${i}`, name, type, maxLength: max, autocomplete: "off", placeholder });
+      el.value = value;
+      return el;
+    };
+    const sex = document.createElement("select");
+    sex.id = `du-p-sex-${i}`;
+    sex.name = "sex";
+    [["", "選択してください"], ["オス", "オス"], ["メス", "メス"]].forEach(([v, t]) => {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = t;
+      sex.appendChild(o);
+    });
+    sex.value = p.sex;
+    const weight = input("weight", "text", 6, p.weight ? String(p.weight) : "", "例：8.5");
+    weight.inputMode = "decimal";
+    const weightWrap = document.createElement("span");
+    weightWrap.className = "duPets_unit";
+    weightWrap.append(weight, document.createTextNode("kg"));
+    dl.appendChild(row("お名前", input("name", "text", 40, p.name), true));
+    dl.appendChild(row("犬種", input("breed", "text", 40, p.breed), true));
+    dl.appendChild(row("性別", sex, true));
+    dl.appendChild(row("年齢", input("age", "text", 20, p.age, "例：3歳"), true));
+    const wRow = row("体重", weightWrap, true);
+    wRow.querySelector("dt")!.innerHTML = `<label for="du-p-weight-${i}">体重</label>`;
+    dl.appendChild(wRow);
+    dl.appendChild(row("狂犬病予防注射済証", photoField("rabies", i + 1, p.rabies, "狂犬病予防注射済証"), false, "（必須）"));
+    dl.appendChild(row("混合ワクチンの接種証明書", photoField("mixed", i + 1, p.mixed, "混合ワクチンの接種証明書"), false, "（お持ちの場合）"));
+    fs.appendChild(dl);
+    const err = document.createElement("p");
+    err.className = "duForm_error";
+    err.dataset.rowError = "1";
+    fs.appendChild(err);
+    rowsEl.appendChild(fs);
+    blocks.push(fs);
+  });
+  consentCell.appendChild(photoField("consent", 0, state.consent, "記入済みの同意書"));
+
+  const modeOf = () => (form.querySelector<HTMLInputElement>('input[name="petMode"]:checked')?.value === "paper" ? "paper" : "form");
+  function syncMode() {
+    const isPaper = modeOf() === "paper";
+    paper!.classList.toggle("js--none", !isPaper);
+    agreeWrap!.classList.toggle("js--none", isPaper);
+    rowsEl!.querySelectorAll<HTMLElement>("[data-info]").forEach((el) => el.classList.toggle("js--none", isPaper));
+  }
+  form.querySelectorAll<HTMLInputElement>('input[name="petMode"]').forEach((r) => {
+    r.checked = r.value === state.mode;
+    r.addEventListener("change", syncMode);
+  });
+  syncMode();
+
+  if (!ctx.editable) {
+    form.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("input, button, select").forEach((el) => { el.disabled = true; });
+    say(state.done ? "ペット同伴のお手続きは、提出済みです。" : ctx.stay ? "チェックアウト日を過ぎたため、提出できません。" : "ご利用日を過ぎたため、提出できません。");
+  } else if (state.done) {
+    say("ペット同伴のお手続きは、提出済みです。内容を修正する場合は、書き換えて「修正した内容で提出する」を押してください。");
+    submit.textContent = "修正した内容で提出する";
+    agree.checked = true;
+  }
+  box.classList.remove("js--none");
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const formErr = form.querySelector<HTMLElement>('[data-error="form"]')!;
+    formErr.textContent = "";
+    blocks.forEach((fs) => { fs.querySelector<HTMLElement>("[data-row-error]")!.textContent = ""; });
+    if (uploading > 0) { formErr.textContent = "写真を送信しています。送信が終わってから、もう一度押してください。"; return; }
+    const mode = modeOf();
+    const val = (fs: HTMLFieldSetElement, name: string) => (fs.querySelector<HTMLInputElement | HTMLSelectElement>(`[name="${name}"]`)?.value ?? "").trim();
+    const pets = blocks.map((fs) => ({ name: val(fs, "name"), breed: val(fs, "breed"), sex: val(fs, "sex"), age: val(fs, "age"), weight: val(fs, "weight") }));
+    submit.disabled = true;
+    const label = submit.textContent;
+    submit.textContent = "提出しています…";
+    try {
+      const res = await fetch(`${API}/pets?${q}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode, pets, agree: agree.checked }) });
+      const out = await res.json();
+      if (out.ok) {
+        say("ペット同伴のお手続きを受け付けました。ご協力ありがとうございます。内容を確認のうえ、不備がある場合のみご連絡いたします。");
+        submit.textContent = "修正した内容で提出する";
+        submit.disabled = false;
+        message.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+      Object.entries(out.errors ?? {}).forEach(([i, text]) => {
+        const fs = blocks[Number(i)];
+        if (fs) fs.querySelector<HTMLElement>("[data-row-error]")!.textContent = String(text);
+      });
+      formErr.textContent = out.message ?? "提出できませんでした。時間をおいてお試しください。";
     } catch {
       formErr.textContent = "通信エラーが発生しました。時間をおいてお試しください。";
     }

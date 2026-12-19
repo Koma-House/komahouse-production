@@ -37,6 +37,10 @@
   .roster td { background: #fffdfb; }
   .roster table { min-width: 0; width: auto; }
   .roster th, .roster td { font-size: 13px; padding: 5px 12px; }
+  .pics { display: flex; flex-wrap: wrap; gap: 14px; margin: 10px 0 4px; }
+  .pics figure { margin: 0; }
+  .pics figcaption { font-size: 12px; margin-bottom: 4px; }
+  .pics img { display: block; max-width: 320px; max-height: 240px; border: 1px solid #ccc; }
 </style>
 </head>
 <body>
@@ -139,13 +143,17 @@
         var confirmed = b.status === "confirmed" && isBooking;
         var pets = (b.pets_small || 0) + (b.pets_large || 0);
         var petText = pets ? "犬" + pets + "頭<div class='small muted'>" + (b.pets_small ? "10kg未満 " + b.pets_small : "") + (b.pets_small && b.pets_large ? "／" : "") + (b.pets_large ? "10kg以上 " + b.pets_large : "") + "</div>" : (isBooking ? "なし" : "");
+        // ペット同伴の手続き（ペットの情報・狂犬病予防注射済証の写真）の提出状況
+        var petDocs = !pets || !isBooking ? "" :
+          "<div class='small'>書類: " + (b.pet_done_at ? "<span class='ok'>提出済み</span> " + when(b.pet_done_at) + (b.pet_mode === "paper" ? "（紙の同意書）" : "") : "<span class='ng'>未提出</span>" + (b.pet_alert_at ? "（事務に通知済み）" : b.pet_nudge_at > 0 ? "（催促メール送信済み）" : "")) + "</div>" +
+          (b.pet_done_at || b.pet_files ? "<div><button class='sub' data-pets='" + esc(b.id) + "'>書類を見る</button></div>" : "");
         var roster = !isBooking ? "" : (b.roster_done_at ? "<span class='ok'>入力済み</span>" : "<span class='ng'>未入力</span>") + " <span class='small muted'>" + (b.roster_count || 0) + "/" + (b.guests || 0) + "名</span>" + (b.roster_count ? "<div><button class='sub' data-roster='" + esc(b.id) + "'>名簿を見る</button></div>" : "");
         var mail = !isBooking ? "" :
           "<div class='small'>予約完了: " + (b.confirm_mail_at ? "<span class='ok'>送信済み</span> " + when(b.confirm_mail_at) : "<span class='ng'>未送信</span>") + "</div>" +
           "<div class='small'>前日案内: " + (b.remind_mail_at ? "<span class='ok'>送信済み</span> " + when(b.remind_mail_at) : "未送信") + "</div>" +
           (b.mail_error ? "<div class='small ng'>送信エラー（" + (b.mail_attempts || 0) + "回）: " + esc(b.mail_error) + "</div>" : "") +
           (confirmed ? "<div><button class='sub' data-resend='confirm' data-id='" + esc(b.id) + "'>予約完了を再送</button><button class='sub' data-resend='remind' data-id='" + esc(b.id) + "'>前日案内を送る</button></div>" : "");
-        return "<tr><td class='num'>" + esc(b.date) + (stay ? "<div class='small muted'>〜" + esc(outDate) + "</div>" : "") + "</td><td class='num'>" + (stay ? "宿泊<div class='small muted'>" + b.nights + "泊</div>" : isBooking ? "日帰り" : "ブロック") + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + (stay ? "IN " + (sc.checkinHour - (b.early_hours || 0)) + ":00" + (b.early_hours ? "（早）" : "") + "<div class='small muted'>OUT " + sc.checkoutHour + ":00</div>" : start + ":00〜22:00") + "</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td>" + petText + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone || "") + "<br>" + esc(b.email || "") + (b.address ? "<div class='small'>" + esc(b.address) + "</div>" : "") + "</td><td>" + roster + "</td><td>" + mail + "</td><td>" + esc(b.note || "") + "</td><td class='num small'>" + esc(b.id) + "</td><td>" +
+        return "<tr><td class='num'>" + esc(b.date) + (stay ? "<div class='small muted'>〜" + esc(outDate) + "</div>" : "") + "</td><td class='num'>" + (stay ? "宿泊<div class='small muted'>" + b.nights + "泊</div>" : isBooking ? "日帰り" : "ブロック") + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + (stay ? "IN " + (sc.checkinHour - (b.early_hours || 0)) + ":00" + (b.early_hours ? "（早）" : "") + "<div class='small muted'>OUT " + sc.checkoutHour + ":00</div>" : start + ":00〜22:00") + "</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td>" + petText + petDocs + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone || "") + "<br>" + esc(b.email || "") + (b.address ? "<div class='small'>" + esc(b.address) + "</div>" : "") + "</td><td>" + roster + "</td><td>" + mail + "</td><td>" + esc(b.note || "") + "</td><td class='num small'>" + esc(b.id) + "</td><td>" +
           (b.status === "confirmed" ? "<button class='sub' data-cancel='" + esc(b.id) + "' data-label='" + esc(b.date + " " + (b.name || "")) + "'>キャンセル</button>" : "") + "</td></tr>";
       }).join("") || "<tr><td colspan='14' class='muted'>予約はまだありません。</td></tr>";
     }).catch(function () { $("msg").textContent = "通信エラーが発生しました。"; });
@@ -200,6 +208,40 @@
         row.innerHTML = "<td colspan='14'><table><thead><tr><th>番号</th><th>氏名</th><th>住所</th><th>電話番号</th></tr></thead><tbody>" +
           d.guests.map(function (g) { return "<tr><td>" + g.idx + "</td><td>" + esc(g.name) + "</td><td>" + esc(g.address) + "</td><td>" + esc(g.phone) + "</td></tr>"; }).join("") + "</tbody></table></td>";
         tr.parentNode.insertBefore(row, tr.nextSibling);
+      });
+      return;
+    }
+    // ペットの書類を見る（その行の下に開く。もう一度押すと閉じる）
+    var pid = t.getAttribute("data-pets");
+    if (pid) {
+      var ptr = t.closest("tr"), pnext = ptr.nextElementSibling;
+      if (pnext && pnext.classList.contains("petdocs")) { pnext.remove(); return; }
+      call("/pets?id=" + encodeURIComponent(pid)).then(function (d) {
+        if (!d.ok || !d.state) { $("msg").textContent = "ペットの書類を読み込めませんでした。"; return; }
+        var st = d.state;
+        var KIND = { rabies: "狂犬病予防注射済証", mixed: "混合ワクチンの証明", consent: "紙の同意書" };
+        var at = function (ms) { var x = new Date(ms + 9 * 3600000); return x.getUTCFullYear() + "/" + (x.getUTCMonth() + 1) + "/" + x.getUTCDate() + " " + x.getUTCHours() + ":" + ("0" + x.getUTCMinutes()).slice(-2); };
+        var head = "<div class='small'>" + (st.done ? "提出（規約への同意）: " + at(st.doneAt) + "　方法: " + (st.mode === "paper" ? "紙の同意書の写真" : "フォーム入力") : "<span class='ng'>未提出</span>（途中まで添付された写真があれば表示します）") + "　写真の削除予定日: " + esc(d.purgeDate) + "</div>";
+        var info = "<table><thead><tr><th>番号</th><th>お名前</th><th>犬種</th><th>性別</th><th>年齢</th><th>体重</th></tr></thead><tbody>" +
+          st.pets.map(function (p, i) { return "<tr><td>" + (i + 1) + "</td>" + (p.name ? "<td>" + esc(p.name) + "</td><td>" + esc(p.breed) + "</td><td>" + esc(p.sex) + "</td><td>" + esc(p.age) + "</td><td>" + esc(p.weight) + "kg</td>" : "<td colspan='5' class='muted'>" + (st.mode === "paper" && st.done ? "紙の同意書の写真をご確認ください" : "未入力") + "</td>") + "</tr>"; }).join("") + "</tbody></table>";
+        var pics = "<div class='pics'>" + d.files.map(function (f) { return "<figure data-pic='" + f.idx + "-" + esc(f.kind) + "'><figcaption>" + (f.idx ? f.idx + "頭目 " : "") + (KIND[f.kind] || esc(f.kind)) + "</figcaption><span class='muted'>読み込み中…</span></figure>"; }).join("") +
+          (d.files.length ? "" : "<span class='muted'>写真はありません（未添付、または保存期間を過ぎて削除済みです）。</span>") + "</div>";
+        var row = document.createElement("tr");
+        row.className = "roster petdocs";
+        row.innerHTML = "<td colspan='14'>" + head + info + pics + "</td>";
+        ptr.parentNode.insertBefore(row, ptr.nextSibling);
+        d.files.forEach(function (f) {
+          var fig = row.querySelector("[data-pic='" + f.idx + "-" + f.kind + "']");
+          fetch(API + "/pet-file?id=" + encodeURIComponent(pid) + "&idx=" + f.idx + "&type=" + encodeURIComponent(f.kind), { headers: { authorization: "Bearer " + token } })
+            .then(function (r) { if (!r.ok) throw new Error("http"); return r.blob(); })
+            .then(function (blob) {
+              var u = URL.createObjectURL(blob), a = document.createElement("a"), img = document.createElement("img");
+              a.href = u; a.target = "_blank"; a.rel = "noopener"; img.src = u; img.alt = "";
+              a.appendChild(img);
+              fig.replaceChild(a, fig.querySelector("span"));
+            })
+            .catch(function () { var sp = fig.querySelector("span"); if (sp) sp.textContent = "写真を読み込めませんでした。"; });
+        });
       });
       return;
     }
