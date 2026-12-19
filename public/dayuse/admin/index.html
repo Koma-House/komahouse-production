@@ -71,6 +71,11 @@
     <button id="btn-csv" type="button" class="sub">利用者名簿をCSVでダウンロード</button>
     <span class="muted">入力済みの利用者全員（氏名・住所・電話番号）が1行ずつ出力されます。</span>
   </div>
+  <p class="muted">※ キャンセル済みの予約は、行の右端の「削除」で一覧から消せます。名簿・ペットの情報と写真も一緒に消え、元に戻せません。</p>
+  <div class="row hide" id="bulk-delete">
+    <button id="btn-delete-canceled" type="button" class="sub">キャンセル済みの予約をまとめて削除</button>
+    <span class="muted">テスト環境のときだけ使えます（テスト予約の片付け用）。</span>
+  </div>
 
   <h2>グッズの注文</h2>
   <div class="status" id="goods-status"></div>
@@ -113,14 +118,16 @@
     return fetch(API + path, opt).then(function (r) { return r.json().then(function (d) { d.httpStatus = r.status; return d; }); });
   }
 
-  function load() {
-    $("msg").textContent = "";
+  function load(keep) {
+    if (keep !== true) $("msg").textContent = "";
     call("/bookings").then(function (d) {
       if (!d.ok) { $("msg").textContent = d.httpStatus === 401 ? "合言葉が違うか、ADMIN_TOKEN が未設定です。" : "読み込みに失敗しました。"; return; }
       try { sessionStorage.setItem("du-admin", token); } catch (e) {}
       loadOrders();
       $("login").classList.add("hide"); $("main").classList.remove("hide");
       var s = d.status;
+      $("bulk-delete").classList.toggle("hide", s.mode !== "test" || !d.bookings.some(function (b) { return b.status === "canceled"; }));
+      var bd = $("btn-delete-canceled"); bd.removeAttribute("data-armed"); bd.textContent = "キャンセル済みの予約をまとめて削除";
       $("status").innerHTML =
         '<span class="chip' + (s.ready ? "" : " ng") + '">' + (s.ready ? "予約受付: 稼働中" : "予約受付: 準備中") + "</span>" +
         '<span class="chip' + (s.mode === "live" ? "" : " ng") + '">fincode: ' + (s.mode === "live" ? "本番環境" : "テスト環境") + "</span>" +
@@ -154,7 +161,8 @@
           (b.mail_error ? "<div class='small ng'>送信エラー（" + (b.mail_attempts || 0) + "回）: " + esc(b.mail_error) + "</div>" : "") +
           (confirmed ? "<div><button class='sub' data-resend='confirm' data-id='" + esc(b.id) + "'>予約完了を再送</button><button class='sub' data-resend='remind' data-id='" + esc(b.id) + "'>前日案内を送る</button></div>" : "");
         return "<tr><td class='num'>" + esc(b.date) + (stay ? "<div class='small muted'>〜" + esc(outDate) + "</div>" : "") + "</td><td class='num'>" + (stay ? "宿泊<div class='small muted'>" + b.nights + "泊</div>" : isBooking ? "日帰り" : "ブロック") + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + (stay ? "IN " + (sc.checkinHour - (b.early_hours || 0)) + ":00" + (b.early_hours ? "（早）" : "") + "<div class='small muted'>OUT " + sc.checkoutHour + ":00</div>" : start + ":00〜22:00") + "</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td>" + petText + petDocs + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone || "") + "<br>" + esc(b.email || "") + (b.address ? "<div class='small'>" + esc(b.address) + "</div>" : "") + "</td><td>" + roster + "</td><td>" + mail + "</td><td>" + esc(b.note || "") + "</td><td class='num small'>" + esc(b.id) + "</td><td>" +
-          (b.status === "confirmed" ? "<button class='sub' data-cancel='" + esc(b.id) + "' data-label='" + esc(b.date + " " + (b.name || "")) + "'>キャンセル</button>" : "") + "</td></tr>";
+          (b.status === "confirmed" ? "<button class='sub' data-cancel='" + esc(b.id) + "' data-label='" + esc(b.date + " " + (b.name || "")) + "'>キャンセル</button>" : "") +
+          (b.status === "canceled" ? "<button class='sub' data-delete='" + esc(b.id) + "'>削除</button>" : "") + "</td></tr>";
       }).join("") || "<tr><td colspan='14' class='muted'>予約はまだありません。</td></tr>";
     }).catch(function () { $("msg").textContent = "通信エラーが発生しました。"; });
   }
@@ -256,11 +264,30 @@
       });
       return;
     }
+    // キャンセル済みの予約を一覧から消す（2回押して実行）
+    var did = t.getAttribute("data-delete");
+    if (did) {
+      if (t.getAttribute("data-armed") !== "1") { t.setAttribute("data-armed", "1"); t.textContent = "もう一度押すと削除（元に戻せません）"; return; }
+      t.disabled = true;
+      call("/delete", { method: "POST", body: JSON.stringify({ id: did }) }).then(function (d) {
+        if (!d.ok) $("msg").textContent = d.message || "削除できませんでした。";
+        load(true);
+      });
+      return;
+    }
     var id = t.getAttribute("data-cancel");
     if (!id) return;
     var btn = t;
     if (btn.getAttribute("data-armed") !== "1") { btn.setAttribute("data-armed", "1"); btn.textContent = "もう一度押すと確定"; return; }
     call("/cancel", { method: "POST", body: JSON.stringify({ id: id }) }).then(load);
+  });
+  $("btn-delete-canceled").addEventListener("click", function () {
+    var t = this;
+    if (t.getAttribute("data-armed") !== "1") { t.setAttribute("data-armed", "1"); t.textContent = "もう一度押すと、キャンセル済みをすべて削除（元に戻せません）"; return; }
+    call("/delete-canceled", { method: "POST", body: "{}" }).then(function (d) {
+      $("msg").textContent = d.ok ? "キャンセル済みの予約を " + d.deleted + " 件削除しました。" : (d.message || "削除できませんでした。");
+      load(true);
+    });
   });
   $("btn-block").addEventListener("click", function () {
     var date = $("block-date").value;
