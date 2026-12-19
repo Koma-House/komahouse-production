@@ -106,6 +106,14 @@ export const petContent = `
     <li>お申し込み内容に虚偽があった場合、または本規約に違反し近隣もしくは施設に迷惑・危険が及ぶと当施設が判断した場合は、ご宿泊をお断りし、または契約を解除して即時退出いただく場合があります。この場合、宿泊料金等の返金はいたしません。</li>
     <li>無断でのペット同伴が判明した場合は、違約金として50,000円および特別清掃料を申し受けます。</li>
 </ol>
+<div class="terms_dl">
+    <h3>同意書のダウンロード</h3>
+    <p>ペット同伴の同意書は、こちらからダウンロードできます。</p>
+    <div class="terms_dl_buttons">
+        <a class="terms_dl_btn" href="/legal/KOMAHOUSE_pet-consent.pdf" download>PDF形式でダウンロード ↓</a>
+        <a class="terms_dl_btn" href="/legal/KOMAHOUSE_pet-consent.docx" download>Word形式でダウンロード ↓</a>
+    </div>
+</div>
 `;
 export const legalContent = `
     <table>
