@@ -1697,6 +1697,16 @@ export class BookingStore extends DurableObject {
   }
 
   // ------------------------------------------------------------ 管理
+  // 予約を、名簿・ペットの情報と写真ごと消す
+  deleteBooking(id) {
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM guests WHERE booking_id=?", id);
+      this.sql.exec("DELETE FROM pets WHERE booking_id=?", id);
+      this.sql.exec("DELETE FROM pet_files WHERE booking_id=?", id);
+      this.sql.exec("DELETE FROM bookings WHERE id=?", id);
+    });
+  }
+
   async handleAdmin(path, request) {
     const auth = request.headers.get("authorization") || "";
     if (!this.env.ADMIN_TOKEN || !safeEqual(auth, `Bearer ${this.env.ADMIN_TOKEN}`)) return json({ ok: false, error: "unauthorized" }, 401);
@@ -1772,6 +1782,21 @@ export class BookingStore extends DurableObject {
         if (!b) return json({ ok: false, error: "not_found" }, 404);
         this.sql.exec("UPDATE bookings SET status='canceled', canceled_at=? WHERE id=?", Date.now(), b.id);
         return json({ ok: true });
+      }
+      if (path === "/admin/delete") {
+        // キャンセル済みの予約を一覧から消す（名簿・ペットの情報と写真も一緒に消える。元に戻せない）
+        const b = this.get(String(body.id || ""));
+        if (!b) return json({ ok: false, error: "not_found" }, 404);
+        if (b.status !== "canceled") return json({ ok: false, error: "not_canceled", message: "キャンセル済みの予約だけ削除できます。" }, 409);
+        this.deleteBooking(b.id);
+        return json({ ok: true, deleted: 1 });
+      }
+      if (path === "/admin/delete-canceled") {
+        // テストで作った予約の片付け用。本番環境では、1件ずつしか消せない
+        if (this.cfg.FINCODE_ENV !== "test") return json({ ok: false, error: "live", message: "まとめての削除は、テスト環境のときだけ使えます。" }, 409);
+        const ids = this.sql.exec("SELECT id FROM bookings WHERE status='canceled'").toArray().map((r) => r.id);
+        ids.forEach((id) => this.deleteBooking(id));
+        return json({ ok: true, deleted: ids.length });
       }
       if (path === "/admin/resend") {
         const b = this.get(String(body.id || ""));
