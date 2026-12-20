@@ -85,13 +85,6 @@
       <tbody id="airhost-rows"></tbody>
     </table>
   </div>
-  <h3 class="muted" style="font-size:13px;margin:18px 0 6px;">AirHost 側のブロック（販売を止めている期間）</h3>
-  <div class="tablewrap">
-    <table>
-      <thead><tr><th>開始</th><th>終了</th><th>日数</th><th>カレンダーの表記</th></tr></thead>
-      <tbody id="airhost-blocks"></tbody>
-    </table>
-  </div>
 
   <h2>グッズの注文</h2>
   <div class="status" id="goods-status"></div>
@@ -156,16 +149,10 @@
       var dj = function (ymd) { var t = new Date(ymd + "T00:00:00Z"); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + "（" + DOW[t.getUTCDay()] + "）"; };
       var ahNote = s.airhostEvents === null ? "<span class='muted'>AirHost のカレンダーが未設定です。</span>" : !d.airhost ? "<span class='ng'>AirHost のカレンダーを取得できませんでした。</span>" : "";
       var ahRes = (d.airhost || []).filter(function (e) { return e.type === "reservation"; });
-      var ahBlk = (d.airhost || []).filter(function (e) { return e.type === "block"; });
       $("airhost-rows").innerHTML = ahNote ? "<tr><td colspan='7'>" + ahNote + "</td></tr>"
         : !ahRes.length ? "<tr><td colspan='7' class='muted'>今後の予約はありません。</td></tr>"
         : ahRes.map(function (e) {
             return "<tr><td>" + dj(e.start) + "</td><td>" + dj(e.end) + "</td><td class='num'>" + e.nights + "泊</td><td>" + (e.channel === "不明" ? "<span class='muted'>不明</span>" : esc(e.channel)) + "</td><td>" + esc(e.name) + "</td><td class='num'>" + (e.guests == null ? "" : e.guests + "名") + "</td><td class='small'>" + esc(e.code) + "</td></tr>";
-          }).join("");
-      $("airhost-blocks").innerHTML = ahNote ? "<tr><td colspan='4'>" + ahNote + "</td></tr>"
-        : !ahBlk.length ? "<tr><td colspan='4' class='muted'>ブロックはありません。</td></tr>"
-        : ahBlk.map(function (e) {
-            return "<tr><td>" + dj(e.start) + "</td><td>" + dj(e.end) + "</td><td class='num'>" + e.nights + "日</td><td class='small'>" + esc(e.summary) + "</td></tr>";
           }).join("");
       if (d.lock) {
         $("lock-url").textContent = d.lock.feedUrl;
