@@ -190,8 +190,16 @@ export function stayQuote(checkIn, nights, guests, today, c = DEFAULTS, petsSmal
 // iCal の文字列のエスケープ（\n \, \; \\）を戻す
 const icalText = (v) => String(v == null ? "" : v).replace(/\\n/gi, "\n").replace(/\\([,;\\])/g, "$1").trim();
 
-// AirHost のカレンダーの表記から、予約元（どの予約サイト経由か）を読み取る。読み取れないときは「不明」
-const CHANNELS = [
+// AirHost のカレンダーの書式（2026-12 に実物で確認）
+//   予約　：SUMMARY「お名前 (予約番号)」、DESCRIPTION「CHECKIN: … CHECKOUT: … NIGHTS: n GUESTS: n PROPERTY: …」
+//   ブロック：SUMMARY「not available」「blocked on airhost」。予約1件ごとに、同じ期間の「not available」も並んで出る
+// 予約元（どの予約サイト経由か）はカレンダーに書かれていないため、予約番号の形から判定する
+const CODE_CHANNELS = [
+  [/^HM[A-Z0-9]{8}$/i, "Airbnb"], // 例: HMPY5P9K28
+  [/^\d{10}$/, "Booking.com"], // 例: 6645707699
+  [/^R\d{9}$/i, "じゃらん（推定）"], // 例: R409236586
+];
+const NAME_CHANNELS = [
   [/air\s?bnb|エアビー/i, "Airbnb"],
   [/booking\.?com|ブッキング/i, "Booking.com"],
   [/jalan|じゃらん/i, "じゃらん"],
@@ -200,16 +208,21 @@ const CHANNELS = [
   [/agoda|アゴダ/i, "Agoda"],
   [/trip\.com|ctrip|携程/i, "Trip.com"],
   [/ikyu|一休/i, "一休.com"],
-  [/yahoo/i, "Yahoo!トラベル"],
-  [/vrbo|homeaway/i, "Vrbo"],
-  [/koma house|自社サイト|direct|booking ?engine|ブッキングエンジン|自社/i, "自社（AirHost の予約ページ・手入力）"],
-  [/block|not available|unavailable|closed|ブロック|売り止め|メンテ/i, "ブロック（販売停止）"],
 ];
-export const channelOf = (ev) => {
-  const text = `${ev.summary || ""}\n${ev.description || ""}\n${ev.uid || ""}`;
-  for (const [re, name] of CHANNELS) if (re.test(text)) return name;
-  return "不明";
+const BLOCK_WORDS = /^\s*(not available|unavailable|blocked( on airhost)?|block|closed|ブロック|売り止め)\s*$/i;
+// カレンダーの1件を「予約」か「ブロック」かに分け、予約なら 予約元・お名前・予約番号・人数 を取り出す
+export const airhostInfo = (ev) => {
+  const summary = ev.summary || "", description = ev.description || "";
+  if (BLOCK_WORDS.test(summary) && !/CHECKIN:/i.test(description)) return { type: "block" };
+  const m = /^(.*?)\s*[（(]([^()（）]+)[)）]\s*$/.exec(summary);
+  const name = m ? m[1].trim() : summary.trim(), code = m ? m[2].trim() : "";
+  const g = /GUESTS:\s*(\d+)/i.exec(description);
+  let channel = "不明";
+  for (const [re, label] of CODE_CHANNELS) if (re.test(code)) { channel = label; break; }
+  if (channel === "不明") for (const [re, label] of NAME_CHANNELS) if (re.test(summary)) { channel = label; break; }
+  return { type: "reservation", channel, name, code, guests: g ? Number(g[1]) : null };
 };
+
 // AirHost の iCal から「泊」の期間 [start, end) を取り出す（end はチェックアウト日）。
 export function parseIcal(text) {
   const lines = String(text).replace(/\r\n[ \t]/g, "").replace(/\n[ \t]/g, "").split(/\r?\n/);
@@ -1826,20 +1839,21 @@ export class BookingStore extends DurableObject {
   }
 
   // ------------------------------------------------------------ 管理
-  // AirHost 側で埋まっている今後の日（他サイト経由の予約など）。管理ページに並べる
+  // AirHost 側で埋まっている今後の日。管理ページに「予約」と「ブロック」に分けて並べる
   airhostList(events) {
     const today = todayJst();
-    // このサイトの予約は AirHost にも連携されるので、同じ期間のものは「自社サイト（連携分）」と表示する
+    // このサイトの予約は AirHost にも連携される。同じ期間のものは予約一覧に出ているので、ここには出さない
     const own = new Set(this.sql.exec("SELECT date,kind,nights FROM bookings WHERE status='confirmed' AND date >= ?", addDays(today, -10)).toArray()
       .map((r) => (r.kind === "stay" ? `${r.date}|${addDays(r.date, r.nights)}` : `${addDays(r.date, -1)}|${addDays(r.date, 1)}`)));
-    return events.filter((e) => e.end >= today).sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0)).map((e) => {
-      const echo = own.has(`${e.start}|${e.end}`);
-      return {
-        start: e.start, end: e.end, nights: Math.round((toUtcMs(e.end) - toUtcMs(e.start)) / 86400000),
-        channel: echo ? "自社サイト（連携分）" : channelOf(e), own: echo,
-        summary: (e.summary || "").slice(0, 120), note: (e.description || "").replace(/\s+/g, " ").slice(0, 160),
-      };
-    });
+    const rows = events.filter((e) => e.end >= today).map((e) => ({
+      start: e.start, end: e.end, nights: Math.round((toUtcMs(e.end) - toUtcMs(e.start)) / 86400000),
+      ...airhostInfo(e), summary: (e.summary || "").slice(0, 120),
+    }));
+    // 予約と同じ期間の「not available」は、その予約の写しなので出さない
+    const reserved = new Set(rows.filter((r) => r.type === "reservation").map((r) => `${r.start}|${r.end}`));
+    return rows
+      .filter((r) => !(r.type === "block" && (reserved.has(`${r.start}|${r.end}`) || own.has(`${r.start}|${r.end}`))))
+      .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
   }
 
   // 予約を、名簿・ペットの情報と写真ごと消す
@@ -1891,8 +1905,9 @@ export class BookingStore extends DurableObject {
       let airhost = null, airhostList = null;
       try {
         if (this.env.AIRHOST_ICAL_URL) {
-          airhostList = this.airhostList(await this.airhostEvents({ maxAgeMs: 60000 }));
-          airhost = airhostList.length;
+          const events = await this.airhostEvents({ maxAgeMs: 60000 });
+          airhostList = this.airhostList(events);
+          airhost = events.filter((e) => e.end >= todayJst()).length;
         }
       } catch (_) { airhost = "error"; }
       return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
