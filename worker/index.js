@@ -1843,17 +1843,12 @@ export class BookingStore extends DurableObject {
   // AirHost 側で埋まっている今後の日。管理ページに「予約」と「ブロック」に分けて並べる
   airhostList(events) {
     const today = todayJst();
-    // このサイトの予約は AirHost にも連携される。同じ期間のものは予約一覧に出ているので、ここには出さない
-    const own = new Set(this.sql.exec("SELECT date,kind,nights FROM bookings WHERE status='confirmed' AND date >= ?", addDays(today, -10)).toArray()
-      .map((r) => (r.kind === "stay" ? `${r.date}|${addDays(r.date, r.nights)}` : `${addDays(r.date, -1)}|${addDays(r.date, 1)}`)));
     const rows = events.filter((e) => e.end >= today).map((e) => ({
       start: e.start, end: e.end, nights: Math.round((toUtcMs(e.end) - toUtcMs(e.start)) / 86400000),
       ...airhostInfo(e), summary: (e.summary || "").slice(0, 120),
     }));
-    // 予約と同じ期間の「not available」は、その予約の写しなので出さない
-    const reserved = new Set(rows.filter((r) => r.type === "reservation").map((r) => `${r.start}|${r.end}`));
-    return rows
-      .filter((r) => !(r.type === "block" && (reserved.has(`${r.start}|${r.end}`) || own.has(`${r.start}|${r.end}`))))
+    // ブロック（not available / blocked on airhost）は一覧に出さない。予約だけを並べる
+    return rows.filter((r) => r.type === "reservation")
       .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
   }
 
