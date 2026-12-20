@@ -197,6 +197,7 @@ const icalText = (v) => String(v == null ? "" : v).replace(/\\n/gi, "\n").replac
 const CODE_CHANNELS = [
   [/^HM[A-Z0-9]{8}$/i, "Airbnb"], // 例: HMPY5P9K28
   [/^\d{10}$/, "Booking.com"], // 例: 6645707699
+  [/^[0-9A-Z]{8}$/i, "じゃらん"], // 例: 0WNXLXN5（英数字8桁）
   [/^R\d{9}$/i, "AirHost（直接予約・手入力）"], // 例: R409236586。AirHost の予約ページからの予約と、AirHost に手入力した予約
 ];
 const NAME_CHANNELS = [
