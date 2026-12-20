@@ -78,11 +78,18 @@
   </div>
 
   <h2>AirHost 側の予約（他の予約サイト経由）</h2>
-  <p class="muted">AirHost のカレンダーから読み込んだ、今後の宿泊です。予約元は、カレンダーの表記から読み取っています。名簿や暗証番号の状況は AirHost でご確認ください。</p>
+  <p class="muted">AirHost のカレンダーから読み込んだ、今後の宿泊です。予約元は、予約番号の形から判定しています（HM＋英数字8桁＝Airbnb、数字10桁＝Booking.com、R＋数字9桁＝じゃらん〈推定〉）。名簿や暗証番号の状況は AirHost でご確認ください。</p>
   <div class="tablewrap">
     <table>
-      <thead><tr><th>チェックイン</th><th>チェックアウト</th><th>泊数</th><th>予約元</th><th>カレンダーの表記</th></tr></thead>
+      <thead><tr><th>チェックイン</th><th>チェックアウト</th><th>泊数</th><th>予約元</th><th>お名前</th><th>人数</th><th>予約番号</th></tr></thead>
       <tbody id="airhost-rows"></tbody>
+    </table>
+  </div>
+  <h3 class="muted" style="font-size:13px;margin:18px 0 6px;">AirHost 側のブロック（販売を止めている期間）</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>開始</th><th>終了</th><th>日数</th><th>カレンダーの表記</th></tr></thead>
+      <tbody id="airhost-blocks"></tbody>
     </table>
   </div>
 
@@ -147,11 +154,18 @@
       // AirHost 側で埋まっている日（他の予約サイト経由の予約など）
       var DOW = ["日", "月", "火", "水", "木", "金", "土"];
       var dj = function (ymd) { var t = new Date(ymd + "T00:00:00Z"); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + "（" + DOW[t.getUTCDay()] + "）"; };
-      $("airhost-rows").innerHTML = s.airhostEvents === null ? "<tr><td colspan='5' class='muted'>AirHost のカレンダーが未設定です。</td></tr>"
-        : !d.airhost ? "<tr><td colspan='5' class='ng'>AirHost のカレンダーを取得できませんでした。</td></tr>"
-        : !d.airhost.length ? "<tr><td colspan='5' class='muted'>今後の予約はありません。</td></tr>"
-        : d.airhost.map(function (e) {
-            return "<tr><td>" + dj(e.start) + "</td><td>" + dj(e.end) + "</td><td class='num'>" + e.nights + "泊</td><td>" + (e.channel === "不明" ? "<span class='muted'>不明</span>" : esc(e.channel)) + "</td><td class='small'>" + esc(e.summary) + (e.note ? "<div class='muted'>" + esc(e.note) + "</div>" : "") + "</td></tr>";
+      var ahNote = s.airhostEvents === null ? "<span class='muted'>AirHost のカレンダーが未設定です。</span>" : !d.airhost ? "<span class='ng'>AirHost のカレンダーを取得できませんでした。</span>" : "";
+      var ahRes = (d.airhost || []).filter(function (e) { return e.type === "reservation"; });
+      var ahBlk = (d.airhost || []).filter(function (e) { return e.type === "block"; });
+      $("airhost-rows").innerHTML = ahNote ? "<tr><td colspan='7'>" + ahNote + "</td></tr>"
+        : !ahRes.length ? "<tr><td colspan='7' class='muted'>今後の予約はありません。</td></tr>"
+        : ahRes.map(function (e) {
+            return "<tr><td>" + dj(e.start) + "</td><td>" + dj(e.end) + "</td><td class='num'>" + e.nights + "泊</td><td>" + (e.channel === "不明" ? "<span class='muted'>不明</span>" : esc(e.channel)) + "</td><td>" + esc(e.name) + "</td><td class='num'>" + (e.guests == null ? "" : e.guests + "名") + "</td><td class='small'>" + esc(e.code) + "</td></tr>";
+          }).join("");
+      $("airhost-blocks").innerHTML = ahNote ? "<tr><td colspan='4'>" + ahNote + "</td></tr>"
+        : !ahBlk.length ? "<tr><td colspan='4' class='muted'>ブロックはありません。</td></tr>"
+        : ahBlk.map(function (e) {
+            return "<tr><td>" + dj(e.start) + "</td><td>" + dj(e.end) + "</td><td class='num'>" + e.nights + "日</td><td class='small'>" + esc(e.summary) + "</td></tr>";
           }).join("");
       if (d.lock) {
         $("lock-url").textContent = d.lock.feedUrl;
