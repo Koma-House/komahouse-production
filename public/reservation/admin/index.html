@@ -77,6 +77,15 @@
     <span class="muted">テスト環境のときだけ使えます（テスト予約の片付け用）。</span>
   </div>
 
+  <h2>AirHost 側の予約（他の予約サイト経由）</h2>
+  <p class="muted">AirHost のカレンダーから読み込んだ、今後の宿泊です。予約元は、カレンダーの表記から読み取っています。名簿や暗証番号の状況は AirHost でご確認ください。</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>チェックイン</th><th>チェックアウト</th><th>泊数</th><th>予約元</th><th>カレンダーの表記</th></tr></thead>
+      <tbody id="airhost-rows"></tbody>
+    </table>
+  </div>
+
   <h2>グッズの注文</h2>
   <div class="status" id="goods-status"></div>
   <div class="tablewrap">
@@ -135,6 +144,15 @@
         '<span class="chip' + (s.airhostEvents === null || s.airhostEvents === "error" ? " ng" : "") + '">AirHost連携: ' + (s.airhostEvents === null ? "未設定" : s.airhostEvents === "error" ? "取得エラー" : "取得OK（今後の予約・ブロック " + s.airhostEvents + " 件）") + "</span>" +
         '<span class="chip' + (s.mail ? "" : " ng") + '">自動メール: ' + (s.mail ? "設定済み（前日メールは " + s.remindHour + ":00 に送信）" : "未設定") + "</span>" +
         '<span class="chip">通知: ' + (s.notify ? "設定済み" : "未設定") + "</span>";
+      // AirHost 側で埋まっている日（他の予約サイト経由の予約など）
+      var DOW = ["日", "月", "火", "水", "木", "金", "土"];
+      var dj = function (ymd) { var t = new Date(ymd + "T00:00:00Z"); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + "（" + DOW[t.getUTCDay()] + "）"; };
+      $("airhost-rows").innerHTML = s.airhostEvents === null ? "<tr><td colspan='5' class='muted'>AirHost のカレンダーが未設定です。</td></tr>"
+        : !d.airhost ? "<tr><td colspan='5' class='ng'>AirHost のカレンダーを取得できませんでした。</td></tr>"
+        : !d.airhost.length ? "<tr><td colspan='5' class='muted'>今後の予約はありません。</td></tr>"
+        : d.airhost.map(function (e) {
+            return "<tr><td>" + dj(e.start) + "</td><td>" + dj(e.end) + "</td><td class='num'>" + e.nights + "泊</td><td>" + (e.channel === "不明" ? "<span class='muted'>不明</span>" : esc(e.channel)) + "</td><td class='small'>" + esc(e.summary) + (e.note ? "<div class='muted'>" + esc(e.note) + "</div>" : "") + "</td></tr>";
+          }).join("");
       if (d.lock) {
         $("lock-url").textContent = d.lock.feedUrl;
         var hm = function (m) { return Math.floor(m / 60) + ":" + ("0" + (m % 60)).slice(-2); };
