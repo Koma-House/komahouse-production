@@ -187,6 +187,29 @@ export function stayQuote(checkIn, nights, guests, today, c = DEFAULTS, petsSmal
 }
 
 // ---------------------------------------------------------------- iCal
+// iCal の文字列のエスケープ（\n \, \; \\）を戻す
+const icalText = (v) => String(v == null ? "" : v).replace(/\\n/gi, "\n").replace(/\\([,;\\])/g, "$1").trim();
+
+// AirHost のカレンダーの表記から、予約元（どの予約サイト経由か）を読み取る。読み取れないときは「不明」
+const CHANNELS = [
+  [/air\s?bnb|エアビー/i, "Airbnb"],
+  [/booking\.?com|ブッキング/i, "Booking.com"],
+  [/jalan|じゃらん/i, "じゃらん"],
+  [/rakuten|楽天/i, "楽天トラベル"],
+  [/expedia|エクスペディア|hotels\.com/i, "Expedia"],
+  [/agoda|アゴダ/i, "Agoda"],
+  [/trip\.com|ctrip|携程/i, "Trip.com"],
+  [/ikyu|一休/i, "一休.com"],
+  [/yahoo/i, "Yahoo!トラベル"],
+  [/vrbo|homeaway/i, "Vrbo"],
+  [/koma house|自社サイト|direct|booking ?engine|ブッキングエンジン|自社/i, "自社（AirHost の予約ページ・手入力）"],
+  [/block|not available|unavailable|closed|ブロック|売り止め|メンテ/i, "ブロック（販売停止）"],
+];
+export const channelOf = (ev) => {
+  const text = `${ev.summary || ""}\n${ev.description || ""}\n${ev.uid || ""}`;
+  for (const [re, name] of CHANNELS) if (re.test(text)) return name;
+  return "不明";
+};
 // AirHost の iCal から「泊」の期間 [start, end) を取り出す（end はチェックアウト日）。
 export function parseIcal(text) {
   const lines = String(text).replace(/\r\n[ \t]/g, "").replace(/\n[ \t]/g, "").split(/\r?\n/);
@@ -206,7 +229,7 @@ export function parseIcal(text) {
     else if (line === "END:VEVENT") {
       if (cur && cur.start) {
         let end = cur.end && cur.end > cur.start ? cur.end : addDays(cur.start, 1);
-        if (cur.status !== "CANCELLED") events.push({ start: cur.start, end, summary: cur.summary || "" });
+        if (cur.status !== "CANCELLED") events.push({ start: cur.start, end, summary: icalText(cur.summary), description: icalText(cur.description), uid: cur.uid || "" });
       }
       cur = null;
     } else if (cur) {
@@ -217,6 +240,8 @@ export function parseIcal(text) {
       if (key === "DTSTART") cur.start = toDate(val);
       else if (key === "DTEND") cur.end = toDate(val);
       else if (key === "SUMMARY") cur.summary = val;
+      else if (key === "DESCRIPTION") cur.description = val;
+      else if (key === "UID") cur.uid = val.trim();
       else if (key === "STATUS") cur.status = val.trim().toUpperCase();
     }
   }
@@ -1801,6 +1826,22 @@ export class BookingStore extends DurableObject {
   }
 
   // ------------------------------------------------------------ 管理
+  // AirHost 側で埋まっている今後の日（他サイト経由の予約など）。管理ページに並べる
+  airhostList(events) {
+    const today = todayJst();
+    // このサイトの予約は AirHost にも連携されるので、同じ期間のものは「自社サイト（連携分）」と表示する
+    const own = new Set(this.sql.exec("SELECT date,kind,nights FROM bookings WHERE status='confirmed' AND date >= ?", addDays(today, -10)).toArray()
+      .map((r) => (r.kind === "stay" ? `${r.date}|${addDays(r.date, r.nights)}` : `${addDays(r.date, -1)}|${addDays(r.date, 1)}`)));
+    return events.filter((e) => e.end >= today).sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0)).map((e) => {
+      const echo = own.has(`${e.start}|${e.end}`);
+      return {
+        start: e.start, end: e.end, nights: Math.round((toUtcMs(e.end) - toUtcMs(e.start)) / 86400000),
+        channel: echo ? "自社サイト（連携分）" : channelOf(e), own: echo,
+        summary: (e.summary || "").slice(0, 120), note: (e.description || "").replace(/\s+/g, " ").slice(0, 160),
+      };
+    });
+  }
+
   // 予約を、名簿・ペットの情報と写真ごと消す
   deleteBooking(id) {
     this.ctx.storage.transactionSync(() => {
@@ -1847,9 +1888,14 @@ export class BookingStore extends DurableObject {
       await this.sweep(true);
       await this.ensureMailScheduled();
       const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,pet_done_at,pet_mode,precheck_r1_at,precheck_r2_at,precheck_alert_at,checkin_mail_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count,(SELECT COUNT(*) FROM pet_files f WHERE f.booking_id=bookings.id) AS pet_files FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
-      let airhost = null;
-      try { airhost = this.env.AIRHOST_ICAL_URL ? (await this.airhostEvents({ maxAgeMs: 60000 })).filter((e) => e.end >= todayJst()).length : null; } catch (_) { airhost = "error"; }
-      return json({ ok: true, bookings: rows, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
+      let airhost = null, airhostList = null;
+      try {
+        if (this.env.AIRHOST_ICAL_URL) {
+          airhostList = this.airhostList(await this.airhostEvents({ maxAgeMs: 60000 }));
+          airhost = airhostList.length;
+        }
+      } catch (_) { airhost = "error"; }
+      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
     }
     if (path === "/admin/roster" && request.method === "GET") {
       const b = this.get(new URL(request.url).searchParams.get("id") || "");
