@@ -8,7 +8,7 @@
 //   AIRHOST_ICAL_URL    AirHost の iCal エクスポートURL（宿泊予約の取り込み用）
 //   MAIL_WEBHOOK_URL    メール送信用スクリプト（Google Apps Script のウェブアプリ）のURL
 //   MAIL_WEBHOOK_SECRET メール送信用スクリプトと共有する合言葉
-//   ADMIN_TOKEN         管理ページ /dayuse/admin/ 用の合言葉（任意）
+//   ADMIN_TOKEN         管理ページ /reservation/admin/ 用の合言葉（任意）
 //   NOTIFY_WEBHOOK_URL  予約通知の送信先（Google Chat / Slack / Discord の Webhook URL、任意）
 //
 // 予約の流れ:
@@ -18,7 +18,7 @@
 // RemoteLOCK（玄関の暗証番号）は、RemoteLOCK クラウドの「iCal連携」でつなぐ。
 //   /dayuse/api/lock.ics?k=<鍵> を RemoteLOCK に登録すると、確定した予約ごとに
 //   その時間だけ使える暗証番号が発行され、予約者にメールで届く。
-//   登録するURL（鍵つき）は管理ページ /dayuse/admin/ に表示される。
+//   登録するURL（鍵つき）は管理ページ /reservation/admin/ に表示される。
 //
 // 宿泊予約（/stay/）もこの API で受ける（予約の kind が "stay"）。
 //   /dayuse/api/stay で空き状況と料金の設定を返し、/dayuse/api/book に kind:"stay" を送ると宿泊として登録する。
@@ -893,7 +893,7 @@ export class BookingStore extends DurableObject {
       ...this.summaryLines(b),
       `お名前：${b.name} 様`, `電話番号：${b.phone || ""}`, `メール：${b.email || ""}`, "",
       `お客様の入力フォーム：${this.rosterUrl(b)}`,
-      `管理ページ：${this.cfg.SITE_ORIGIN}/dayuse/admin/`,
+      `管理ページ：${this.cfg.SITE_ORIGIN}/reservation/admin/`,
     ];
     const label = missing.includes("roster") ? (missing.includes("pets") ? "名簿・ペット書類が未提出です" : "名簿が未入力です（暗証番号は未送信）") : "ペット書類が未提出です";
     return { subject: `【要確認】${label}（${b.date} ${b.name} 様）`, text: lines.join("\n") };
@@ -915,7 +915,7 @@ export class BookingStore extends DurableObject {
     }
     const heavy = pets.filter((p) => p.weight >= 10).length;
     if (heavy > (b.pets_large || 0)) lines.push("", `※ 体重10kg以上が${heavy}頭です（ご予約時の申告は${b.pets_large || 0}頭）。料金の差額のご案内が必要か、ご確認ください。`);
-    lines.push("", `写真の確認：${this.cfg.SITE_ORIGIN}/dayuse/admin/ （「ペット」の欄の「書類を見る」）`, `写真は ${this.petPurgeDate(b)} に自動で削除されます。`);
+    lines.push("", `写真の確認：${this.cfg.SITE_ORIGIN}/reservation/admin/ （「ペット」の欄の「書類を見る」）`, `写真は ${this.petPurgeDate(b)} に自動で削除されます。`);
     return { subject: `【ペット書類の提出】${b.date} ${b.name} 様（予約番号 ${b.id}）`, text: lines.join("\n") };
   }
   // 保存の期限を過ぎた写真を消す
