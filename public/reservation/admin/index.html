@@ -85,6 +85,13 @@
       <tbody id="airhost-rows"></tbody>
     </table>
   </div>
+  <h3 class="muted" style="font-size:13px;margin:18px 0 6px;">予約は入っていないが、販売を止めている日</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>期間（泊まる夜）</th><th>泊数</th></tr></thead>
+      <tbody id="airhost-blocks"></tbody>
+    </table>
+  </div>
 
   <h2>グッズの注文</h2>
   <div class="status" id="goods-status"></div>
@@ -149,6 +156,12 @@
       var dj = function (ymd) { var t = new Date(ymd + "T00:00:00Z"); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + "（" + DOW[t.getUTCDay()] + "）"; };
       var ahNote = s.airhostEvents === null ? "<span class='muted'>AirHost のカレンダーが未設定です。</span>" : !d.airhost ? "<span class='ng'>AirHost のカレンダーを取得できませんでした。</span>" : "";
       var ahRes = (d.airhost || []).filter(function (e) { return e.type === "reservation"; });
+      var ahBlk = (d.airhost || []).filter(function (e) { return e.type === "block"; });
+      $("airhost-blocks").innerHTML = ahNote ? "<tr><td colspan='2'>" + ahNote + "</td></tr>"
+        : !ahBlk.length ? "<tr><td colspan='2' class='muted'>販売を止めている日はありません。</td></tr>"
+        : ahBlk.map(function (e) {
+            return "<tr><td>" + dj(e.start) + (e.last !== e.start ? " 〜 " + dj(e.last) : "") + "</td><td class='num'>" + e.nights + "泊</td></tr>";
+          }).join("");
       $("airhost-rows").innerHTML = ahNote ? "<tr><td colspan='7'>" + ahNote + "</td></tr>"
         : !ahRes.length ? "<tr><td colspan='7' class='muted'>今後の予約はありません。</td></tr>"
         : ahRes.map(function (e) {

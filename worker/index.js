@@ -262,6 +262,21 @@ export function parseIcal(text) {
   return events;
 }
 
+// 販売停止の期間を求める：ブロックの期間（重なりあり）から、予約が入っている夜を除き、連続する夜をまとめる。
+// 期間はどれも [開始, 終了)（終了の日の夜は含まない）。today より前の夜は出さない
+export const stoppedRanges = (blocks, taken, today) => {
+  const covered = (ymd, ranges) => ranges.some(([s, e]) => s <= ymd && ymd < e);
+  const points = [...new Set(blocks.flat().concat(taken.flat(), [today]))].filter((d) => d >= today).sort();
+  const out = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const s = points[i], e = points[i + 1]; // この区間の中では、状態は変わらない
+    if (!covered(s, blocks) || covered(s, taken)) continue;
+    if (out.length && out[out.length - 1][1] === s) out[out.length - 1][1] = e;
+    else out.push([s, e]);
+  }
+  return out;
+};
+
 // 日帰り（10〜22時）は、前泊のチェックアウト(11時)・当日泊のチェックイン(14時)と重なる。
 // → 宿泊 [start, end) が start <= D <= end のとき、D の日帰りは不可。
 export const stayBlocksDay = (ev, ymd) => ev.start <= ymd && ymd <= ev.end;
@@ -1840,16 +1855,21 @@ export class BookingStore extends DurableObject {
   }
 
   // ------------------------------------------------------------ 管理
-  // AirHost 側で埋まっている今後の日。管理ページに「予約」と「ブロック」に分けて並べる
+  // AirHost 側で埋まっている今後の日。管理ページに「予約」と「販売停止の期間」に分けて並べる
   airhostList(events) {
     const today = todayJst();
     const rows = events.filter((e) => e.end >= today).map((e) => ({
       start: e.start, end: e.end, nights: Math.round((toUtcMs(e.end) - toUtcMs(e.start)) / 86400000),
-      ...airhostInfo(e), summary: (e.summary || "").slice(0, 120),
+      ...airhostInfo(e),
     }));
-    // ブロック（not available / blocked on airhost）は一覧に出さない。予約だけを並べる
-    return rows.filter((r) => r.type === "reservation")
-      .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
+    const reservations = rows.filter((r) => r.type === "reservation");
+    // 予約が入っている夜（AirHost 側の予約と、このサイトで受けた予約）。販売停止の期間からは除く
+    const taken = [...reservations.map((r) => [r.start, r.end]),
+      ...this.sql.exec("SELECT date,kind,nights FROM bookings WHERE status='confirmed' AND date >= ?", addDays(today, -10)).toArray()
+        .map((r) => (r.kind === "stay" ? [r.date, addDays(r.date, r.nights)] : [addDays(r.date, -1), addDays(r.date, 1)]))];
+    const stops = stoppedRanges(rows.filter((r) => r.type === "block").map((r) => [r.start, r.end]), taken, today)
+      .map(([start, end]) => ({ type: "block", start, end, last: addDays(end, -1), nights: Math.round((toUtcMs(end) - toUtcMs(start)) / 86400000) }));
+    return [...reservations, ...stops].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
   }
 
   // 予約を、名簿・ペットの情報と写真ごと消す
