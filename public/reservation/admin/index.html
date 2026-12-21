@@ -77,19 +77,12 @@
     <span class="muted">テスト環境のときだけ使えます（テスト予約の片付け用）。</span>
   </div>
 
-  <h2>AirHost 側の予約（他の予約サイト経由）</h2>
-  <p class="muted">AirHost のカレンダーから読み込んだ、今後の宿泊です。予約元は、予約番号の形から判定しています（HM＋英数字8桁＝Airbnb、数字10桁＝Booking.com、英数字8桁＝じゃらん、R＋数字9桁＝AirHost の予約ページ・手入力）。それ以外の形は「不明」と表示します。名簿や暗証番号の状況は AirHost でご確認ください。</p>
+  <h2>AirHost 側の予約と販売停止</h2>
+  <p class="muted">AirHost のカレンダーから読み込んだ、今後の宿泊と、予約は入っていないが販売を止めている期間です。販売停止の期間も、最後の夜の翌日をチェックアウト（清掃）の日として表示します。予約元は、予約番号の形から判定しています（HM＋英数字8桁＝Airbnb、数字10桁＝Booking.com、英数字8桁＝じゃらん、R＋数字9桁＝AirHost の予約ページ・手入力）。それ以外の形は「不明」と表示します。名簿や暗証番号の状況は AirHost でご確認ください。</p>
   <div class="tablewrap">
     <table>
-      <thead><tr><th>チェックイン</th><th>チェックアウト</th><th>泊数</th><th>予約元</th><th>お名前</th><th>人数</th><th>予約番号</th></tr></thead>
+      <thead><tr><th>チェックイン</th><th>チェックアウト（清掃）</th><th>泊数</th><th>予約元</th><th>お名前</th><th>人数</th><th>予約番号</th></tr></thead>
       <tbody id="airhost-rows"></tbody>
-    </table>
-  </div>
-  <h3 class="muted" style="font-size:13px;margin:18px 0 6px;">予約は入っていないが、販売を止めている日</h3>
-  <div class="tablewrap">
-    <table>
-      <thead><tr><th>期間（泊まる夜）</th><th>泊数</th></tr></thead>
-      <tbody id="airhost-blocks"></tbody>
     </table>
   </div>
 
@@ -155,17 +148,13 @@
       var DOW = ["日", "月", "火", "水", "木", "金", "土"];
       var dj = function (ymd) { var t = new Date(ymd + "T00:00:00Z"); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + "（" + DOW[t.getUTCDay()] + "）"; };
       var ahNote = s.airhostEvents === null ? "<span class='muted'>AirHost のカレンダーが未設定です。</span>" : !d.airhost ? "<span class='ng'>AirHost のカレンダーを取得できませんでした。</span>" : "";
-      var ahRes = (d.airhost || []).filter(function (e) { return e.type === "reservation"; });
-      var ahBlk = (d.airhost || []).filter(function (e) { return e.type === "block"; });
-      $("airhost-blocks").innerHTML = ahNote ? "<tr><td colspan='2'>" + ahNote + "</td></tr>"
-        : !ahBlk.length ? "<tr><td colspan='2' class='muted'>販売を止めている日はありません。</td></tr>"
-        : ahBlk.map(function (e) {
-            return "<tr><td>" + dj(e.start) + (e.last !== e.start ? " 〜 " + dj(e.last) : "") + "</td><td class='num'>" + e.nights + "泊</td></tr>";
-          }).join("");
+      var ahAll = d.airhost || [];
       $("airhost-rows").innerHTML = ahNote ? "<tr><td colspan='7'>" + ahNote + "</td></tr>"
-        : !ahRes.length ? "<tr><td colspan='7' class='muted'>今後の予約はありません。</td></tr>"
-        : ahRes.map(function (e) {
-            return "<tr><td>" + dj(e.start) + "</td><td>" + dj(e.end) + "</td><td class='num'>" + e.nights + "泊</td><td>" + (e.channel === "不明" ? "<span class='muted'>不明</span>" : esc(e.channel)) + "</td><td>" + esc(e.name) + "</td><td class='num'>" + (e.guests == null ? "" : e.guests + "名") + "</td><td class='small'>" + esc(e.code) + "</td></tr>";
+        : !ahAll.length ? "<tr><td colspan='7' class='muted'>今後の予約・販売停止はありません。</td></tr>"
+        : ahAll.map(function (e) {
+            var head = "<tr><td>" + dj(e.start) + "</td><td>" + dj(e.end) + "</td><td class='num'>" + e.nights + "泊</td>";
+            if (e.type === "block") return head + "<td><strong>販売停止</strong><span class='muted'>（予約なし）</span></td><td></td><td></td><td></td></tr>";
+            return head + "<td>" + (e.channel === "不明" ? "<span class='muted'>不明</span>" : esc(e.channel)) + "</td><td>" + esc(e.name) + "</td><td class='num'>" + (e.guests == null ? "" : e.guests + "名") + "</td><td class='small'>" + esc(e.code) + "</td></tr>";
           }).join("");
       if (d.lock) {
         $("lock-url").textContent = d.lock.feedUrl;
