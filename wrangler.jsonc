@@ -7,7 +7,7 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "run_worker_first": ["/dayuse/api/*"]
+    "run_worker_first": ["/dayuse/api/*", "/.well-known/*"]
   },
   // 日帰り予約の保存先（Durable Object / SQLite）
   "durable_objects": {
