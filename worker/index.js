@@ -646,17 +646,29 @@ export class BookingStore extends DurableObject {
     const c = this.cfg;
     if (![...c.PAY_TYPES, ...c.GOODS_PAY_TYPES].includes("Googlepay") || !this.env.FINCODE_SECRET_KEY) return;
     if (this.metaGet(`shop_id_${c.FINCODE_ENV}`)) return;
+    // 設定で直接指定することもできる（FINCODE_SHOP_ID_TEST / FINCODE_SHOP_ID_LIVE）
+    const fixed = String(this.env[`FINCODE_SHOP_ID_${c.FINCODE_ENV.toUpperCase()}`] || "").trim();
+    if (/^s_[\w-]{1,40}$/.test(fixed)) { this.metaSet(`shop_id_${c.FINCODE_ENV}`, fixed); return; }
     const tried = Number(this.metaGet("shop_id_tried") || 0);
-    if (Date.now() - tried < 600000) return;
+    if (Date.now() - tried < 120000) return;
     this.metaSet("shop_id_tried", Date.now());
+    // うまく取れないときに原因が分かるよう、fincode の応答の状態（HTTPの番号・エラーコード・項目名）だけを残す
+    const steps = [];
+    const note = (label, r) => {
+      const d = r && r.data;
+      const codes = d && Array.isArray(d.errors) ? d.errors.map((e) => e && e.error_code).filter(Boolean).join(",") : "";
+      const first = d && Array.isArray(d.list) ? d.list[0] : d;
+      steps.push(`${label}:${r ? r.status : "-"}${codes ? `(${codes})` : ""}${r && r.ok ? `[${d && Array.isArray(d.list) ? `list${d.list.length} ` : ""}${first && typeof first === "object" ? Object.keys(first).filter((k) => /shop|tenant/i.test(k)).join("/") || "no-shop-key" : "empty"}]` : ""}`);
+    };
     try {
       for (const t of ["Card", "Googlepay", "Amazonpay"]) {
-        await this.fincode("GET", `/v1/payments?pay_type=${t}&limit=1`);
-        if (this.metaGet(`shop_id_${c.FINCODE_ENV}`)) return;
+        note(`list-${t}`, await this.fincode("GET", `/v1/payments?pay_type=${t}&limit=1`));
+        if (this.metaGet(`shop_id_${c.FINCODE_ENV}`)) break;
       }
       // 決済が1件もないショップでは、実行しない決済登録（1円・請求は発生しない）を1件作ってショップIDを得る
-      await this.fincode("POST", "/v1/payments", { id: `SHOPID${randomString(12)}`, pay_type: "Googlepay", job_code: "CAPTURE", amount: "1", client_field_1: "ショップIDの確認用（決済は行いません）" });
-    } catch (err) { console.error("shop id lookup failed", err); }
+      if (!this.metaGet(`shop_id_${c.FINCODE_ENV}`)) note("regist", await this.fincode("POST", "/v1/payments", { id: `SHOPID${randomString(12)}`, pay_type: "Googlepay", job_code: "CAPTURE", amount: "1", client_field_1: "ショップIDの確認用（決済は行いません）" }));
+    } catch (err) { steps.push(`error:${String(err && err.message ? err.message : err).slice(0, 80)}`); console.error("shop id lookup failed", err); }
+    this.metaSet("shop_id_diag", steps.join(" ").slice(0, 400));
   }
   // ページに渡す Google Pay の設定。使えないときは null
   googlePayConfig(types) {
@@ -677,7 +689,7 @@ export class BookingStore extends DurableObject {
   googlePayStatus() {
     const c = this.cfg, live = c.FINCODE_ENV === "live";
     const on = [...c.PAY_TYPES, ...c.GOODS_PAY_TYPES].includes("Googlepay");
-    return { on, shopId: Boolean(this.metaGet(`shop_id_${c.FINCODE_ENV}`)), merchantId: Boolean(c.GOOGLE_PAY_MERCHANT_ID), liveFlag: c.GOOGLE_PAY_LIVE, usable: Boolean(this.googlePayConfig(on ? ["Googlepay"] : [])), env: live ? "PRODUCTION" : "TEST" };
+    return { on, diag: this.metaGet(`shop_id_${c.FINCODE_ENV}`) ? "" : this.metaGet("shop_id_diag") || "", shopId: Boolean(this.metaGet(`shop_id_${c.FINCODE_ENV}`)), merchantId: Boolean(c.GOOGLE_PAY_MERCHANT_ID), liveFlag: c.GOOGLE_PAY_LIVE, usable: Boolean(this.googlePayConfig(on ? ["Googlepay"] : [])), env: live ? "PRODUCTION" : "TEST" };
   }
   // Google Pay のトークンで決済する。3Dセキュア認証が要るときは、移動先のURLを返す。
   // 戻り値: { ok: true, redirect } | { ok: false, message }
@@ -1374,6 +1386,8 @@ export class BookingStore extends DurableObject {
       earlyPerHour: c.EARLY_PER_HOUR, earlyMaxHours: c.EARLY_MAX_HOURS, windowDays: c.WINDOW_DAYS,
       minLeadDays: c.MIN_LEAD_DAYS, refundDays: c.REFUND_DAYS, maxGuests: c.MAX_GUESTS, mode: c.FINCODE_ENV,
       payLabels: this.payLabels(c.PAY_TYPES), googlePay: this.googlePayConfig(c.PAY_TYPES),
+      // Google Pay を出せない理由の手がかり（fincode の応答の番号とエラーコードだけ。ショップIDが取れたら空になる）
+      googlePayDiag: c.PAY_TYPES.includes("Googlepay") && !this.metaGet(`shop_id_${c.FINCODE_ENV}`) ? this.metaGet("shop_id_diag") || "" : undefined,
       petFee: c.PET_FEE, petFeeLarge: c.PET_FEE_LARGE, petMax: c.PET_MAX, petLargeMax: c.PET_LARGE_MAX,
       stay: {
         checkinHour: c.STAY_CHECKIN_HOUR, checkoutHour: c.STAY_CHECKOUT_HOUR, maxGuests: c.STAY_MAX_GUESTS, maxNights: c.STAY_MAX_NIGHTS,
