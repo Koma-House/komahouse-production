@@ -4,7 +4,7 @@
 // /dayuse/api/* だけがこの Worker に届く。その他のページは静的ファイルがそのまま配信される。
 //
 // 必要なシークレット（Cloudflare ダッシュボード > komahouse > 設定 > 変数とシークレット）:
-//   FINCODE_SECRET_KEY  fincode のシークレットキー（FINCODE_ENV に合わせてテスト用／本番用）
+//   FINCODE_SECRET_KEY  fincode のシークレットキー。テスト用（m_test_…）を入れるとテスト環境、本番用を入れると本番環境につながる
 //   AIRHOST_ICAL_URL    AirHost の iCal エクスポートURL（宿泊予約の取り込み用）
 //   MAIL_WEBHOOK_URL    メール送信用スクリプト（Google Apps Script のウェブアプリ）のURL
 //   MAIL_WEBHOOK_SECRET メール送信用スクリプトと共有する合言葉
@@ -37,7 +37,15 @@
 //
 // グッズ販売（/goods/）の注文もこの API で受ける（/dayuse/api/goods/*）。
 //   注文は orders 表に入れ、予約（bookings）とは別に扱う。決済・完了メール・管理ページの仕組みは予約と共通。
-//   GOODS_OPEN=1 にするまでは一般には販売せず、テスト環境の確認用URL（/goods/?preview）からだけ注文できる。
+//   GOODS_OPEN=1 にするまでは一般には販売せず、確認用URLからだけ注文できる。
+//
+// 公開の切り替え（wrangler.jsonc の vars）: DAYUSE_OPEN / STAY_OPEN / GOODS_OPEN を "1" にしたものだけ、一般に受け付ける。
+//   一般に受け付けるのは、本番環境（本番用のキー）で、かつ公開にしたものだけ。
+//   それ以外のときは、確認用URLからだけ予約・注文できる。テスト環境では ?preview、
+//   本番環境では ?preview=<合言葉>（管理ページに表示。合言葉が合わない予約・注文はサーバー側で断る）。
+//
+// 決済手段（PAY_TYPES / GOODS_PAY_TYPES）: Card（クレジットカード）・Amazonpay（Amazon Pay）・Paypay。
+//   複数指定して決済画面を開けなかったときは、カードだけでやり直す。
 import { DurableObject } from "cloudflare:workers";
 
 // ---------------------------------------------------------------- 設定
@@ -58,6 +66,7 @@ const DEFAULTS = {
   PET_MAX: 5, // 合計5頭まで
   PET_LARGE_MAX: 2, // うち10kg以上は2頭まで
   REMIND_HOUR: 10, // 前日メールを送る時刻（利用日の前日・日本時間）
+  RETURN_WAIT_MS: 1500, // 決済画面から戻ったとき、確定の反映待ちなら確かめ直すまでの間隔（3回まで）
   MAIL_RETRY_MIN: 10, // 自動メールの送信に失敗したとき、やり直すまでの分数
   LOCK_LEAD_MIN: 30, // 暗証番号は利用開始の30分前から有効（10:00開始なら 9:30）
   LOCK_TRAIL_MIN: 30, // 暗証番号は利用終了の30分後まで有効（22:00終了なら 22:30）
@@ -108,6 +117,31 @@ const HOLIDAYS = new Set([
   "2028-09-22", "2028-10-09", "2028-11-03", "2028-11-23",
 ]);
 
+const PAY_LABELS = { Card: "クレジットカード", Amazonpay: "Amazon Pay", Paypay: "PayPay" };
+
+// Amazon Pay に渡す配送先（グッズ）。都道府県と、それ以降を1行60バイトまでの最大3行に分ける。分けられないときは null（配送先を渡さずに決済する）
+const PREFECTURES = "北海道|青森県|岩手県|宮城県|秋田県|山形県|福島県|茨城県|栃木県|群馬県|埼玉県|千葉県|東京都|神奈川県|新潟県|富山県|石川県|福井県|山梨県|長野県|岐阜県|静岡県|愛知県|三重県|滋賀県|京都府|大阪府|兵庫県|奈良県|和歌山県|鳥取県|島根県|岡山県|広島県|山口県|徳島県|香川県|愛媛県|高知県|福岡県|佐賀県|長崎県|熊本県|大分県|宮崎県|鹿児島県|沖縄県";
+const utf8Bytes = (t) => new TextEncoder().encode(t).length;
+export const amazonShipping = ({ name, phone, zip, address }) => {
+  const m = String(address || "").trim().match(new RegExp(`^(${PREFECTURES})\\s*(.+)$`));
+  const tel = String(phone || "");
+  if (!m || !/^\d{7}$/.test(String(zip || "")) || !/^\d{1,13}$/.test(tel)) return null;
+  const who = String(name || "").trim();
+  if (!who || utf8Bytes(who) > 50) return null;
+  const lines = [];
+  let cur = "";
+  for (const ch of m[2]) {
+    if (utf8Bytes(cur + ch) > 60) { lines.push(cur); cur = ch; } else cur += ch;
+  }
+  if (cur) lines.push(cur);
+  const trimmed = lines.map((l) => l.trim()).filter(Boolean);
+  if (!trimmed.length || trimmed.length > 3) return null;
+  const out = { country_code: "JP", postal_code: String(zip), state_or_region: m[1], addr_line_1: trimmed[0], name: who, phone_number: tel };
+  if (trimmed[1]) out.addr_line_2 = trimmed[1];
+  if (trimmed[2]) out.addr_line_3 = trimmed[2];
+  return out;
+};
+
 function config(env) {
   const num = (k) => {
     const v = Number(env[k]);
@@ -115,14 +149,24 @@ function config(env) {
   };
   const c = {};
   for (const k of Object.keys(DEFAULTS)) c[k] = num(k);
-  c.FINCODE_ENV = env.FINCODE_ENV === "live" ? "live" : "test";
+  // 接続先は、入っているシークレットキーの種類に合わせる（キーと接続先の食い違いを防ぐ）。
+  // fincode のシークレットキーは m_ で始まり、テスト用は m_test_ で始まる。それ以外の m_ のキーは本番用として扱う。m_ で始まらないときは FINCODE_ENV に従う
+  const secret = String(env.FINCODE_SECRET_KEY || "");
+  c.KEY_ENV = /^m_test_/.test(secret) ? "test" : /^m_/.test(secret) ? "live" : "";
+  c.FINCODE_ENV = c.KEY_ENV || (env.FINCODE_ENV === "live" ? "live" : "test");
   c.FINCODE_BASE = env.FINCODE_API_BASE || (c.FINCODE_ENV === "live" ? "https://api.fincode.jp" : "https://api.test.fincode.jp");
-  c.PAY_TYPES = String(env.PAY_TYPES || "Card").split(",").map((s) => s.trim()).filter((s) => ["Card", "Paypay"].includes(s));
-  if (!c.PAY_TYPES.length) c.PAY_TYPES = ["Card"];
-  // グッズの決済手段。fincode の決済画面（リダイレクト型）で使えるのはカード・PayPay など。PayPay は fincode で利用申請が通ってから使える
-  c.GOODS_PAY_TYPES = String(env.GOODS_PAY_TYPES || "Card,Paypay").split(",").map((s) => s.trim()).filter((s) => ["Card", "Paypay"].includes(s));
-  if (!c.GOODS_PAY_TYPES.length) c.GOODS_PAY_TYPES = ["Card"];
-  c.GOODS_OPEN = env.GOODS_OPEN === "1" || env.GOODS_OPEN === "true"; // 一般への販売を始めるときに 1 にする
+  // 決済手段。fincode で利用できるようになっているものだけを指定する（クレジットカード・Amazon Pay）
+  const payTypes = (v) => {
+    const t = [...new Set(String(v || "Card,Amazonpay").split(",").map((x) => x.trim()).filter((x) => PAY_LABELS[x]))];
+    return t.length ? t : ["Card"];
+  };
+  c.PAY_TYPES = payTypes(env.PAY_TYPES);
+  c.GOODS_PAY_TYPES = payTypes(env.GOODS_PAY_TYPES);
+  // 一般に受け付けるもの（"1" にしたものだけ。本番環境のときに有効）
+  const flag = (k) => env[k] === "1" || env[k] === "true";
+  c.GOODS_OPEN = flag("GOODS_OPEN");
+  c.DAYUSE_OPEN = flag("DAYUSE_OPEN");
+  c.STAY_OPEN = flag("STAY_OPEN");
   c.GOODS_EMAIL = env.GOODS_EMAIL || "contact@koma-house.com"; // グッズの窓口（返信先・控えの宛先）
   c.SITE_ORIGIN = (env.SITE_ORIGIN || "https://koma-house.com").replace(/\/$/, "");
   c.CONTACT_EMAIL = env.CONTACT_EMAIL || "info@koma-house.com"; // 予約関係の窓口
@@ -441,16 +485,102 @@ export class BookingStore extends DurableObject {
     return this.sql.exec("SELECT value FROM meta WHERE key='lock_feed_key'").one().value;
   }
 
+  // 確認用URLの合言葉（本番環境で、一般公開の前に予約・注文を試すためのもの）。初回に自動で作り、以後は同じものを使う。
+  previewKey() {
+    const row = this.sql.exec("SELECT value FROM meta WHERE key='preview_key'").toArray()[0];
+    if (row) return row.value;
+    this.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('preview_key', ?)", randomString(24));
+    return this.sql.exec("SELECT value FROM meta WHERE key='preview_key'").one().value;
+  }
+  // 一般に受け付けているか。what: "dayuse" | "stay" | "goods"
+  isOpen(what) {
+    const c = this.cfg;
+    return c.FINCODE_ENV === "live" && Boolean(what === "stay" ? c.STAY_OPEN : what === "goods" ? c.GOODS_OPEN : c.DAYUSE_OPEN);
+  }
+  // "open"（一般に受付中）| "preview"（確認用URLで表示中）| "closed"（準備中）
+  access(what, preview) {
+    if (this.isOpen(what)) return "open";
+    if (preview === null || preview === undefined) return "closed";
+    if (this.cfg.FINCODE_ENV === "test") return "preview";
+    return safeEqual(String(preview), this.previewKey()) ? "preview" : "closed";
+  }
+  // 確認用の表示のまま画面を行き来するために、URLに付けるもの（一般に受付中なら不要）
+  previewQuery(what) {
+    if (this.isOpen(what)) return "";
+    return this.cfg.FINCODE_ENV === "test" ? "preview=1" : `preview=${this.previewKey()}`;
+  }
+  whatOf(b) { return b.kind === "stay" ? "stay" : "dayuse"; }
+
   ready() {
     return Boolean(this.env.FINCODE_SECRET_KEY && this.env.AIRHOST_ICAL_URL && this.mailReady());
+  }
+
+  // 決済手段ごとの指定をつける。amazon は Amazon Pay に渡す追加の指定（配送先など）
+  payParams(req, types, description, amazon = {}) {
+    const c = this.cfg;
+    if (types.includes("Card")) req.card = { job_code: "CAPTURE", tds_type: "2", tds2_type: "2" };
+    if (types.includes("Paypay")) req.paypay = { job_code: "CAPTURE", order_description: description };
+    // Amazon Pay は、購入者への連絡先（サイトのURLとメールアドレス）の指定が必須。指定しないと仮売上になるので即時売上を明示する
+    if (types.includes("Amazonpay")) req.amazonpay = { job_code: "CAPTURE", product_type: "pay_only", note_to_buyer: `${c.SITE_ORIGIN}/ ${amazon.email || c.CONTACT_EMAIL} `, ...(amazon.shipping ? { product_type: "pay_and_ship", amazonpay_shipping: amazon.shipping } : {}) };
+    return req;
+  }
+  // 決済画面のURLを作る。指定した決済手段で作れなかったときは、条件をゆるめてやり直す（Amazon Pay の配送先なし → カードだけ）
+  async openSession(build, types, amazon = {}) {
+    const tries = [{ types, amazon }];
+    if (types.includes("Amazonpay") && amazon.shipping) tries.push({ types, amazon: { ...amazon, shipping: null } });
+    if (types.length > 1 && types.includes("Card")) tries.push({ types: ["Card"], amazon: {} });
+    let r = { ok: false, status: 0, data: null }, first = null;
+    for (let i = 0; i < tries.length; i++) {
+      try { r = await this.fincode("POST", "/v1/sessions", build(tries[i].types, tries[i].amazon)); } catch (err) { r = { ok: false, status: 0, data: null }; console.error("fincode session error", err); }
+      if (r.ok && r.data && r.data.link_url) {
+        if (i > 0 && tries[i].types.length < types.length) await this.payFallbackNotice(types, first);
+        return r;
+      }
+      console.error("fincode session failed", i, r.status, JSON.stringify(r.data));
+      if (i === 0) first = r;
+    }
+    return r;
+  }
+  // カードだけでやり直したことを知らせる（1日1回まで）
+  async payFallbackNotice(types, r) {
+    const today = todayJst();
+    const row = this.sql.exec("SELECT value FROM meta WHERE key='pay_fallback_day'").toArray()[0];
+    if (row && row.value === today) return;
+    this.sql.exec("INSERT INTO meta (key, value) VALUES ('pay_fallback_day', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", today);
+    await this.notify(`【確認】決済画面を ${types.map((t) => PAY_LABELS[t]).join("・")} で開けなかったため、クレジットカードだけで開きました。fincode で利用できる決済手段をご確認ください。（fincode の応答: ${r ? r.status : "-"} ${r && r.data ? JSON.stringify(r.data).slice(0, 300) : ""}）`);
+  }
+
+  // 支払いの確定待ち（Amazon Pay の売上確定処理中など）の予約・注文を、しばらくの間 1分おきに確かめ直す
+  async markRecheck() {
+    this.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('recheck_until', ?)", String(Date.now() + 3 * 3600000));
+    await this.kick(Date.now() + 60000);
+  }
+  async recheckPending() {
+    const row = this.sql.exec("SELECT value FROM meta WHERE key='recheck_until'").toArray()[0];
+    if (!row) return;
+    let again = false;
+    if (Date.now() <= Number(row.value) && this.env.FINCODE_SECRET_KEY) {
+      for (const b of this.sql.exec("SELECT * FROM bookings WHERE status='pending' AND session_id IS NOT NULL ORDER BY created_at DESC LIMIT 20").toArray()) {
+        const info = {};
+        await this.reconcile(b, info);
+        if (info.processing) again = true;
+      }
+      for (const o of this.sql.exec("SELECT * FROM orders WHERE status='pending' AND session_id IS NOT NULL ORDER BY created_at DESC LIMIT 20").toArray()) {
+        const info = {};
+        await this.reconcileOrder(o, info);
+        if (info.processing) again = true;
+      }
+    }
+    if (again) await this.kick(Date.now() + 60000);
+    else this.sql.exec("DELETE FROM meta WHERE key='recheck_until'");
   }
 
   async fetch(request) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/dayuse\/api/, "").replace(/\/$/, "") || "/";
     try {
-      if (path === "/availability" && request.method === "GET") return await this.handleAvailability();
-      if (path === "/stay" && request.method === "GET") return await this.handleStay();
+      if (path === "/availability" && request.method === "GET") return await this.handleAvailability(url);
+      if (path === "/stay" && request.method === "GET") return await this.handleStay(url);
       if (path === "/book" && request.method === "POST") return await this.handleBook(request);
       if (path === "/return") return await this.handleReturn(url);
       if (path === "/cancel") return await this.handleCancel(url);
@@ -460,7 +590,7 @@ export class BookingStore extends DurableObject {
       if (path === "/roster") return await this.handleRoster(url, request);
       if (path === "/pets" && request.method === "POST") return await this.handlePets(url, request);
       if (path === "/pets/file" && request.method === "POST") return await this.handlePetFile(url, request);
-      if (path === "/goods" && request.method === "GET") return this.handleGoodsInfo();
+      if (path === "/goods" && request.method === "GET") return this.handleGoodsInfo(url);
       if (path === "/goods/order" && request.method === "POST") return await this.handleGoodsOrder(request);
       if (path === "/goods/order" && request.method === "GET") return await this.handleGoodsOrderView(url);
       if (path === "/goods/return") return await this.handleGoodsReturn(url, false);
@@ -499,7 +629,7 @@ export class BookingStore extends DurableObject {
 
   // 決済済みかを fincode に問い合わせる。 'paid' | 'unpaid' | 'unknown'（通信失敗など）
   async paymentState(b, payTypes = this.cfg.PAY_TYPES) {
-    let unknown = false;
+    let unknown = false, processing = false;
     for (const payType of payTypes) {
       let r;
       try {
@@ -508,19 +638,24 @@ export class BookingStore extends DurableObject {
       if (r.ok && r.data) {
         const st = r.data.status;
         if ((st === "CAPTURED" || st === "AUTHORIZED") && Number(r.data.amount) === Number(b.amount)) return { state: "paid", payType };
-        if (st === "AWAITING_CUSTOMER_PAYMENT" || st === "AWAITING_PAYMENT_APPROVAL" || st === "AUTHENTICATED") unknown = true;
+        // Amazon Pay は、購入者が支払いを承認したあと売上確定までに時間がかかることがある（AWAITING_PAYMENT_APPROVAL）
+        if (st === "AWAITING_PAYMENT_APPROVAL") { unknown = true; processing = true; }
+        if (st === "AWAITING_CUSTOMER_PAYMENT" || st === "AUTHENTICATED") unknown = true;
       } else if (r.status >= 500 || r.status === 429 || r.status === 401 || r.status === 403) {
         unknown = true;
       }
     }
-    return { state: unknown ? "unknown" : "unpaid" };
+    return { state: unknown ? "unknown" : "unpaid", processing };
   }
 
   // 仮押さえ中・解放済みの予約について、決済が済んでいないかを確認して状態を進める
-  async reconcile(b) {
+  // info.processing: 支払いは承認済みで、確定の反映を待っている
+  async reconcile(b, info = {}) {
     const now = Date.now();
+    info.processing = false;
     if (b.status === "confirmed" || b.status === "canceled" || b.status === "paid_conflict" || b.status === "failed") return b.status;
     const pay = await this.paymentState(b);
+    if (pay.processing) { info.processing = true; await this.markRecheck(); }
     if (pay.state === "paid") {
       if (b.status === "pending") {
         this.sql.exec("UPDATE bookings SET status='confirmed', confirmed_at=?, pay_type=? WHERE id=? AND status='pending'", now, pay.payType, b.id);
@@ -994,6 +1129,7 @@ export class BookingStore extends DurableObject {
 
   async alarm() {
     try { await this.processMail(); } catch (err) { console.error("mail alarm failed", err && err.stack ? err.stack : err); await this.ctx.storage.setAlarm(Date.now() + this.cfg.MAIL_RETRY_MIN * 60000); }
+    try { await this.recheckPending(); } catch (err) { console.error("recheck failed", err && err.stack ? err.stack : err); }
   }
 
   // 未送信の予約完了メール・前日メールを送る。失敗した分は MAIL_RETRY_MIN 分後にやり直す（8回まで）。
@@ -1159,6 +1295,7 @@ export class BookingStore extends DurableObject {
       startHour: c.START_HOUR, endHour: c.END_HOUR, priceWeekday: c.PRICE_WEEKDAY, priceHoliday: c.PRICE_HOLIDAY,
       earlyPerHour: c.EARLY_PER_HOUR, earlyMaxHours: c.EARLY_MAX_HOURS, windowDays: c.WINDOW_DAYS,
       minLeadDays: c.MIN_LEAD_DAYS, refundDays: c.REFUND_DAYS, maxGuests: c.MAX_GUESTS, mode: c.FINCODE_ENV,
+      payLabels: c.PAY_TYPES.map((t) => PAY_LABELS[t]),
       petFee: c.PET_FEE, petFeeLarge: c.PET_FEE_LARGE, petMax: c.PET_MAX, petLargeMax: c.PET_LARGE_MAX,
       stay: {
         checkinHour: c.STAY_CHECKIN_HOUR, checkoutHour: c.STAY_CHECKOUT_HOUR, maxGuests: c.STAY_MAX_GUESTS, maxNights: c.STAY_MAX_NIGHTS,
@@ -1170,16 +1307,17 @@ export class BookingStore extends DurableObject {
     };
   }
 
-  async handleAvailability() {
-    if (!this.ready()) return json({ ok: true, ready: false, config: this.publicConfig(), days: [] });
+  async handleAvailability(url) {
+    const access = this.access("dayuse", url.searchParams.get("preview"));
+    if (!this.ready()) return json({ ok: true, ready: false, access, config: this.publicConfig(), days: [] });
     await this.sweep();
     await this.ensureMailScheduled();
     try {
       const { today, days } = await this.computeDays();
-      return json({ ok: true, ready: true, today, days, config: this.publicConfig() });
+      return json({ ok: true, ready: true, access, today, days, config: this.publicConfig() });
     } catch (err) {
       console.error("availability failed", err);
-      return json({ ok: true, ready: false, reason: "calendar_unavailable", config: this.publicConfig(), days: [] });
+      return json({ ok: true, ready: false, access, reason: "calendar_unavailable", config: this.publicConfig(), days: [] });
     }
   }
 
@@ -1212,16 +1350,17 @@ export class BookingStore extends DurableObject {
     return { today, nights };
   }
 
-  async handleStay() {
-    if (!this.env.AIRHOST_ICAL_URL) return json({ ok: true, ready: false, bookable: false, config: this.publicConfig(), nights: [] });
+  async handleStay(url) {
+    const access = this.access("stay", url.searchParams.get("preview"));
+    if (!this.env.AIRHOST_ICAL_URL) return json({ ok: true, ready: false, bookable: false, access, config: this.publicConfig(), nights: [] });
     await this.sweep();
     await this.ensureMailScheduled();
     try {
       const { today, nights } = await this.computeNights();
-      return json({ ok: true, ready: true, bookable: this.ready(), today, nights, config: this.publicConfig() });
+      return json({ ok: true, ready: true, bookable: this.ready(), access, today, nights, config: this.publicConfig() });
     } catch (err) {
       console.error("stay availability failed", err);
-      return json({ ok: true, ready: false, bookable: false, reason: "calendar_unavailable", config: this.publicConfig(), nights: [] });
+      return json({ ok: true, ready: false, bookable: false, access, reason: "calendar_unavailable", config: this.publicConfig(), nights: [] });
     }
   }
 
@@ -1233,6 +1372,10 @@ export class BookingStore extends DurableObject {
     try { body = await request.json(); } catch (_) { return json({ ok: false, error: "bad_request", message: "入力内容を確認してください。" }, 400); }
 
     const stay = body.kind === "stay";
+    // 本番環境では、一般に受付中か、確認用URLの合言葉が合うときだけ受け付ける
+    if (c.FINCODE_ENV === "live" && this.access(stay ? "stay" : "dayuse", body.preview) === "closed") {
+      return json({ ok: false, error: "not_open", message: "オンライン予約は現在準備中です。" }, 503);
+    }
     const date = body.date;
     const early = Number(body.earlyHours || 0);
     const earlyMax = stay ? c.STAY_EARLY_MAX_HOURS : c.EARLY_MAX_HOURS;
@@ -1328,7 +1471,7 @@ export class BookingStore extends DurableObject {
 
     const startHour = c.START_HOUR - early;
     const q = `b=${id}&k=${token}`;
-    const req = {
+    const build = (types, amazon) => this.payParams({
       success_url: `${c.SITE_ORIGIN}/dayuse/api/return?${q}`,
       cancel_url: `${c.SITE_ORIGIN}/dayuse/api/cancel?${q}`,
       expire: fincodeDateTime(expiresAt),
@@ -1338,21 +1481,17 @@ export class BookingStore extends DurableObject {
       guide_mail_send_flag: "0",
       thanks_mail_send_flag: "1",
       transaction: {
-        pay_type: c.PAY_TYPES,
+        pay_type: types,
         amount: String(amount),
         order_id: id,
         client_field_1: stay ? `宿泊 ${date} から${nights}泊${early ? ` IN ${c.STAY_CHECKIN_HOUR - early}:00` : ""}` : `日帰り ${date} ${startHour}:00-${c.END_HOUR}:00`,
         client_field_2: `${name} / ${guests}名${petsSmall + petsLarge ? ` / 犬${petsSmall + petsLarge}頭` : ""}`.slice(0, 100),
         client_field_3: phone,
       },
-    };
-    if (c.PAY_TYPES.includes("Card")) req.card = { job_code: "CAPTURE", tds_type: "2", tds2_type: "2" };
-    if (c.PAY_TYPES.includes("Paypay")) req.paypay = { job_code: "CAPTURE", order_description: `KOMA HOUSE ${stay ? "宿泊" : "日帰り"} ${date}` };
+    }, types, `KOMA HOUSE ${stay ? "宿泊" : "日帰り"} ${date}`, amazon);
 
-    let r;
-    try { r = await this.fincode("POST", "/v1/sessions", req); } catch (err) { r = { ok: false, status: 0, data: null }; console.error("fincode session error", err); }
+    const r = await this.openSession(build, c.PAY_TYPES);
     if (!r.ok || !r.data || !r.data.link_url) {
-      console.error("fincode session failed", r.status, JSON.stringify(r.data));
       this.sql.exec("UPDATE bookings SET status='failed' WHERE id=?", id);
       return json({ ok: false, error: "payment_unavailable", message: "決済画面を開けませんでした。時間をおいてお試しください。" }, 502);
     }
@@ -1370,33 +1509,45 @@ export class BookingStore extends DurableObject {
   async handleReturn(url) {
     const b = this.findByToken(url);
     if (!b) return redirect("/dayuse/");
-    const st = await this.reconcile(b);
+    const info = {};
+    let st = await this.reconcile(b, info);
+    // 確定の反映待ちのときは、少しだけ待って確かめ直す
+    for (let i = 0; i < 3 && st === "pending" && info.processing; i++) {
+      await new Promise((done) => setTimeout(done, this.cfg.RETURN_WAIT_MS));
+      st = await this.reconcile(this.get(b.id), info);
+    }
     const q = `b=${b.id}&k=${b.token}`;
     const base = b.kind === "stay" ? "/stay/" : "/dayuse/";
     if (st === "confirmed") return redirect(`${base}thanks/?${q}`);
-    return redirect(`${base}?pay=${st === "paid_conflict" ? "conflict" : "pending"}&${q}`);
+    const pq = this.previewQuery(this.whatOf(b));
+    return redirect(`${base}?pay=${st === "paid_conflict" ? "conflict" : info.processing ? "processing" : "pending"}&${q}${pq ? `&${pq}` : ""}`);
   }
 
   async handleCancel(url) {
     const b = this.findByToken(url);
     if (!b) return redirect("/dayuse/");
-    const st = await this.reconcile(b);
+    const info = {};
+    const st = await this.reconcile(b, info);
     const q = `b=${b.id}&k=${b.token}`;
     const base = b.kind === "stay" ? "/stay/" : "/dayuse/";
     if (st === "confirmed") return redirect(`${base}thanks/?${q}`);
+    const pq = this.previewQuery(this.whatOf(b));
+    // 支払いは承認済みで確定の反映を待っているときは、中止の扱いにしない（日付の仮押さえも外さない）
+    if (st === "pending" && info.processing) return redirect(`${base}?pay=processing&${q}${pq ? `&${pq}` : ""}`);
     if (st === "pending") this.sql.exec("UPDATE bookings SET status='released' WHERE id=? AND status='pending'", b.id);
-    return redirect(`${base}?pay=canceled`);
+    return redirect(`${base}?pay=canceled${pq ? `&${pq}` : ""}`);
   }
 
   async handleBooking(url) {
     const b = this.findByToken(url);
     if (!b) return json({ ok: false, error: "not_found" }, 404);
-    const st = await this.reconcile(b);
+    const info = {};
+    const st = await this.reconcile(b, info);
     const c = this.cfg;
     return json({
       ok: true,
       booking: {
-        id: b.id, status: st, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR,
+        id: b.id, status: st, processing: st === "pending" && info.processing, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR,
         kind: b.kind, nights: b.nights, ...this.whenLabels(b),
         earlyHours: b.early_hours, guests: b.guests, name: b.name, email: b.email, amount: b.amount,
         pets: this.petsLabel(b).replace("ペットなし", "なし"), rosterDone: Boolean(b.roster_done_at),
@@ -1664,24 +1815,27 @@ export class BookingStore extends DurableObject {
     if (!o || !safeEqual(o.token, url.searchParams.get("k") || "")) return null;
     return o;
   }
-  // テスト環境では、確認用の表示（?preview）のまま画面を行き来できるようにする
+  // 一般販売の前は、確認用の表示（?preview）のまま画面を行き来できるようにする
   goodsPage(path, query = "") {
-    const q = [this.cfg.FINCODE_ENV === "test" ? "preview=1" : "", query].filter(Boolean).join("&");
+    const q = [this.previewQuery("goods"), query].filter(Boolean).join("&");
     return `/goods/${path}${q ? `?${q}` : ""}`;
   }
 
-  handleGoodsInfo() {
+  handleGoodsInfo(url) {
     const c = this.cfg;
     return json({
-      ok: true, ready: this.goodsReady(), mode: c.FINCODE_ENV, open: c.GOODS_OPEN,
+      ok: true, ready: this.goodsReady(), mode: c.FINCODE_ENV, open: this.isOpen("goods"), access: this.access("goods", url.searchParams.get("preview")),
+      payLabels: c.GOODS_PAY_TYPES.map((t) => PAY_LABELS[t]),
       item: { ...GOODS_ITEM, price: c.GOODS_PRICE, shipping: c.GOODS_SHIPPING, freeShippingQty: c.GOODS_FREE_SHIPPING_QTY, maxQty: c.GOODS_MAX_QTY },
     });
   }
 
-  async reconcileOrder(o) {
+  async reconcileOrder(o, info = {}) {
     const now = Date.now();
+    info.processing = false;
     if (o.status === "confirmed" || o.status === "canceled" || o.status === "failed") return o.status;
     const pay = await this.paymentState(o, this.cfg.GOODS_PAY_TYPES);
+    if (pay.processing) { info.processing = true; await this.markRecheck(); }
     if (pay.state === "paid") {
       this.sql.exec("UPDATE orders SET status='confirmed', confirmed_at=?, pay_type=? WHERE id=? AND status IN ('pending','expired','released')", now, pay.payType, o.id);
       await this.notify(`【グッズの注文が入りました】${GOODS_ITEM.name} ×${o.qty}／${yen(o.amount)}円\n${o.name} 様\n〒${o.zip} ${o.address}\nTEL ${o.phone}／${o.email}\n注文番号 ${o.id}${o.note ? `\n備考: ${o.note}` : ""}`);
@@ -1698,10 +1852,10 @@ export class BookingStore extends DurableObject {
   async handleGoodsOrder(request) {
     const c = this.cfg;
     if (!this.goodsReady()) return json({ ok: false, error: "not_ready", message: "オンライン販売は現在準備中です。" }, 503);
-    // 一般販売の開始前は、テスト環境でだけ注文を受ける（本番の決済では受けない）
-    if (!c.GOODS_OPEN && c.FINCODE_ENV !== "test") return json({ ok: false, error: "not_open", message: "オンライン販売は現在準備中です。" }, 503);
     let body;
     try { body = await request.json(); } catch (_) { return json({ ok: false, error: "bad_request", message: "入力内容を確認してください。" }, 400); }
+    // 本番環境では、一般に販売中か、確認用URLの合言葉が合うときだけ受け付ける
+    if (c.FINCODE_ENV === "live" && this.access("goods", body.preview) === "closed") return json({ ok: false, error: "not_open", message: "オンライン販売は現在準備中です。" }, 503);
 
     const qty = Number(body.qty);
     const name = String(body.name || "").trim();
@@ -1749,8 +1903,7 @@ export class BookingStore extends DurableObject {
     );
 
     const q = `b=${id}&k=${token}`;
-    const session = (types) => {
-      const req = {
+    const build = (types, amazon) => this.payParams({
         success_url: `${c.SITE_ORIGIN}/dayuse/api/goods/return?${q}`,
         cancel_url: `${c.SITE_ORIGIN}/dayuse/api/goods/cancel?${q}`,
         expire: fincodeDateTime(expiresAt),
@@ -1767,20 +1920,10 @@ export class BookingStore extends DurableObject {
           client_field_2: name.slice(0, 100),
           client_field_3: phone,
         },
-      };
-      if (types.includes("Card")) req.card = { job_code: "CAPTURE", tds_type: "2", tds2_type: "2" };
-      if (types.includes("Paypay")) req.paypay = { job_code: "CAPTURE", order_description: "KOMA HOUSE サウナポンチョ" };
-      return this.fincode("POST", "/v1/sessions", req);
-    };
-    let r;
-    try { r = await session(c.GOODS_PAY_TYPES); } catch (err) { r = { ok: false, status: 0, data: null }; console.error("fincode goods session error", err); }
-    // PayPay などが fincode 側でまだ使えない場合は、カードだけでやり直す
-    if ((!r.ok || !r.data || !r.data.link_url) && c.GOODS_PAY_TYPES.length > 1 && c.GOODS_PAY_TYPES.includes("Card")) {
-      console.error("fincode goods session failed, retrying with Card only", r.status, JSON.stringify(r.data));
-      try { r = await session(["Card"]); } catch (err) { r = { ok: false, status: 0, data: null }; console.error("fincode goods session error", err); }
-    }
+      }, types, "KOMA HOUSE サウナポンチョ", amazon);
+    // Amazon Pay には、配送する商品として配送先を渡す（渡せない住所のときは、配送先なしで決済する）
+    const r = await this.openSession(build, c.GOODS_PAY_TYPES, { email: c.GOODS_EMAIL, shipping: amazonShipping({ name, phone, zip, address }) });
     if (!r.ok || !r.data || !r.data.link_url) {
-      console.error("fincode goods session failed", r.status, JSON.stringify(r.data));
       this.sql.exec("UPDATE orders SET status='failed' WHERE id=?", id);
       return json({ ok: false, error: "payment_unavailable", message: "決済画面を開けませんでした。時間をおいてお試しください。" }, 502);
     }
@@ -1792,25 +1935,31 @@ export class BookingStore extends DurableObject {
   async handleGoodsReturn(url, canceled) {
     const o = this.orderByToken(url);
     if (!o) return redirect("/goods/");
-    const st = await this.reconcileOrder(o);
+    const info = {};
+    let st = await this.reconcileOrder(o, info);
+    for (let i = 0; i < 3 && st === "pending" && info.processing; i++) {
+      await new Promise((done) => setTimeout(done, this.cfg.RETURN_WAIT_MS));
+      st = await this.reconcileOrder(this.getOrder(o.id), info);
+    }
     const q = `b=${o.id}&k=${o.token}`;
     if (st === "confirmed") return redirect(this.goodsPage("thanks/", q));
-    if (canceled) {
+    if (canceled && !(st === "pending" && info.processing)) {
       if (st === "pending") this.sql.exec("UPDATE orders SET status='released' WHERE id=? AND status='pending'", o.id);
       return redirect(this.goodsPage("", "pay=canceled"));
     }
-    return redirect(this.goodsPage("", `pay=pending&${q}`));
+    return redirect(this.goodsPage("", `pay=${info.processing ? "processing" : "pending"}&${q}`));
   }
 
   async handleGoodsOrderView(url) {
     const found = this.orderByToken(url);
     if (!found) return json({ ok: false, error: "not_found" }, 404);
-    const st = await this.reconcileOrder(found);
+    const info = {};
+    const st = await this.reconcileOrder(found, info);
     const o = this.getOrder(found.id);
     return json({
-      ok: true,
+      ok: true, mode: this.cfg.FINCODE_ENV,
       order: {
-        id: o.id, status: st, item: GOODS_ITEM.name, variant: GOODS_ITEM.variant, qty: o.qty,
+        id: o.id, status: st, processing: st === "pending" && info.processing, item: GOODS_ITEM.name, variant: GOODS_ITEM.variant, qty: o.qty,
         unitPrice: o.unit_price, items: o.unit_price * o.qty, shipping: o.shipping, amount: o.amount,
         name: o.name, email: o.email, zip: o.zip, address: o.address,
         resumeUrl: st === "pending" && o.link_url && o.expires_at > Date.now() ? o.link_url : null,
@@ -1872,6 +2021,15 @@ export class BookingStore extends DurableObject {
     return [...reservations, ...stops].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
   }
 
+  // 管理ページに出す、公開の状態と確認用URL
+  publishStatus() {
+    const c = this.cfg;
+    return [["dayuse", "日帰り", "/dayuse/", c.DAYUSE_OPEN], ["stay", "宿泊", "/stay/", c.STAY_OPEN], ["goods", "グッズ", "/goods/", c.GOODS_OPEN]].map(([what, label, path, flag]) => {
+      const pq = this.previewQuery(what);
+      return { what, label, open: this.isOpen(what), flag: Boolean(flag), url: `${c.SITE_ORIGIN}${path}${pq ? `?${pq}` : ""}` };
+    });
+  }
+
   // 予約を、名簿・ペットの情報と写真ごと消す
   deleteBooking(id) {
     this.ctx.storage.transactionSync(() => {
@@ -1889,7 +2047,7 @@ export class BookingStore extends DurableObject {
       await this.sweep(true);
       await this.ensureMailScheduled();
       const rows = this.sql.exec("SELECT id,status,item,qty,unit_price,shipping,amount,name,email,phone,zip,address,note,pay_type,created_at,confirmed_at,canceled_at,shipped_at,mail_at,mail_attempts,mail_error FROM orders WHERE status IN ('confirmed','pending','canceled') ORDER BY created_at DESC LIMIT 300").toArray();
-      return json({ ok: true, orders: rows, item: GOODS_ITEM, status: { ready: this.goodsReady(), mode: this.cfg.FINCODE_ENV, open: this.cfg.GOODS_OPEN, payTypes: this.cfg.GOODS_PAY_TYPES } });
+      return json({ ok: true, orders: rows, item: GOODS_ITEM, status: { ready: this.goodsReady(), mode: this.cfg.FINCODE_ENV, open: this.isOpen("goods"), payTypes: this.cfg.GOODS_PAY_TYPES.map((t) => PAY_LABELS[t]) } });
     }
     if (path.startsWith("/admin/orders/") && request.method === "POST") {
       let body;
@@ -1926,7 +2084,7 @@ export class BookingStore extends DurableObject {
           airhost = events.filter((e) => e.end >= todayJst()).length;
         }
       } catch (_) { airhost = "error"; }
-      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
+      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, keyEnv: this.cfg.KEY_ENV, payTypes: this.cfg.PAY_TYPES.map((t) => PAY_LABELS[t]), publish: this.publishStatus(), airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
     }
     if (path === "/admin/roster" && request.method === "GET") {
       const b = this.get(new URL(request.url).searchParams.get("id") || "");
