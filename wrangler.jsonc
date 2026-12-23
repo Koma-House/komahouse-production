@@ -18,9 +18,12 @@
     // fincode の接続先は、Cloudflare に入れたシークレットキーの種類（テスト用は m_test_ で始まる。それ以外は本番用）で自動的に決まる。
     // FINCODE_ENV は、キーの種類を判別できないときにだけ使う予備の指定
     "FINCODE_ENV": "test",
-    // 決済手段（予約／グッズ）: Card（クレジットカード）, Amazonpay（Amazon Pay）
-    "PAY_TYPES": "Card,Amazonpay",
-    "GOODS_PAY_TYPES": "Card,Amazonpay",
+    // 決済手段（予約／グッズ）: Card（クレジットカード）, Amazonpay（Amazon Pay）, Googlepay（Google Pay）
+    "PAY_TYPES": "Card,Amazonpay,Googlepay",
+    "GOODS_PAY_TYPES": "Card,Amazonpay,Googlepay",
+    // Google Pay: Google Pay & Wallet Console の販売者ID。本番環境では、Google に koma-house.com の承認を受けてから GOOGLE_PAY_LIVE を "1" にする
+    "GOOGLE_PAY_MERCHANT_ID": "BCR2DN6D6K5KTXLU",
+    "GOOGLE_PAY_LIVE": "0",
     // 一般に受け付けるものを "1" にする（本番環境のときに有効）。"0" の間は、管理ページに出る確認用URLからだけ予約・注文できる
     "DAYUSE_OPEN": "0",
     "STAY_OPEN": "0",
