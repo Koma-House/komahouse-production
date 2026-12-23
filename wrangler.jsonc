@@ -22,7 +22,7 @@
     "PAY_TYPES": "Card,Amazonpay,Googlepay",
     "GOODS_PAY_TYPES": "Card,Amazonpay,Googlepay",
     // Google Pay: Google Pay & Wallet Console の販売者ID。本番環境では、Google に koma-house.com の承認を受けてから GOOGLE_PAY_LIVE を "1" にする
-    "GOOGLE_PAY_MERCHANT_ID": "BCR2DN6D6K5KTXLU",
+    "GOOGLE_PAY_MERCHANT_ID": "BCR2DN6D6DBOFTR4",
     "GOOGLE_PAY_LIVE": "0",
     // 一般に受け付けるものを "1" にする（本番環境のときに有効）。"0" の間は、管理ページに出る確認用URLからだけ予約・注文できる
     "DAYUSE_OPEN": "0",
