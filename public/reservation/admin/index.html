@@ -77,6 +77,15 @@
     <span class="muted">テスト環境のときだけ使えます（テスト予約の片付け用）。</span>
   </div>
 
+  <h2>公開の状態と確認用URL</h2>
+  <p class="muted" id="publish-note"></p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>種類</th><th>状態</th><th>確認用URL</th></tr></thead>
+      <tbody id="publish-rows"></tbody>
+    </table>
+  </div>
+
   <h2>AirHost 側の予約と販売停止</h2>
   <p class="muted">AirHost のカレンダーから読み込んだ、今後の宿泊と、予約は入っていないが販売を止めている期間です。販売停止の期間も、最後の夜の翌日をチェックアウト（清掃）の日として表示します。予約元は、予約番号の形から判定しています（HM＋英数字8桁＝Airbnb、数字10桁＝Booking.com、英数字8桁＝じゃらん、R＋数字9桁＝AirHost の予約ページ・手入力）。それ以外の形は「不明」と表示します。名簿や暗証番号の状況は AirHost でご確認ください。</p>
   <div class="tablewrap">
@@ -139,11 +148,20 @@
       var bd = $("btn-delete-canceled"); bd.removeAttribute("data-armed"); bd.textContent = "キャンセル済みの予約をまとめて削除";
       $("status").innerHTML =
         '<span class="chip' + (s.ready ? "" : " ng") + '">' + (s.ready ? "予約受付: 稼働中" : "予約受付: 準備中") + "</span>" +
-        '<span class="chip' + (s.mode === "live" ? "" : " ng") + '">fincode: ' + (s.mode === "live" ? "本番環境" : "テスト環境") + "</span>" +
-        '<span class="chip' + (s.fincodeKey ? "" : " ng") + '">fincodeキー: ' + (s.fincodeKey ? "設定済み" : "未設定") + "</span>" +
+        '<span class="chip' + (s.mode === "live" ? "" : " ng") + '">fincode: ' + (s.mode === "live" ? "本番環境（実際に決済されます）" : "テスト環境") + "</span>" +
+        '<span class="chip' + (s.fincodeKey && s.keyEnv ? "" : " ng") + '">fincodeキー: ' + (!s.fincodeKey ? "未設定" : s.keyEnv === "live" ? "本番用" : s.keyEnv === "test" ? "テスト用" : "設定済み（種類を判別できません）") + "</span>" +
+        '<span class="chip">決済手段: ' + esc((s.payTypes || []).join("・")) + "</span>" +
         '<span class="chip' + (s.airhostEvents === null || s.airhostEvents === "error" ? " ng" : "") + '">AirHost連携: ' + (s.airhostEvents === null ? "未設定" : s.airhostEvents === "error" ? "取得エラー" : "取得OK（今後の予約・ブロック " + s.airhostEvents + " 件）") + "</span>" +
         '<span class="chip' + (s.mail ? "" : " ng") + '">自動メール: ' + (s.mail ? "設定済み（前日メールは " + s.remindHour + ":00 に送信）" : "未設定") + "</span>" +
         '<span class="chip">通知: ' + (s.notify ? "設定済み" : "未設定") + "</span>";
+      // 公開の状態と、確認用URL
+      $("publish-note").innerHTML = s.mode === "live"
+        ? "本番環境です。「準備中」のものは、下の確認用URLからだけ予約・注文でき、<b>実際に決済されます</b>（確認後の返金は fincode の管理画面で行います）。確認用URLは関係者以外に渡さないでください。"
+        : "テスト環境です。下の確認用URLからだけ予約・注文でき、実際の決済は行われません。本番用の fincode キーに入れ替えると、本番環境に切り替わります（一般への公開は別の設定で、切り替えただけでは公開されません）。";
+      $("publish-rows").innerHTML = (s.publish || []).map(function (p) {
+        return "<tr><td>" + esc(p.label) + "</td><td>" + (p.open ? "<span class='ok'>一般に受付中</span>" : "準備中" + (p.flag ? "<div class='small muted'>公開の設定は済み。本番環境に切り替わると受付が始まります</div>" : "")) + "</td><td>" +
+          (p.open ? "<span class='muted'>（公開中のため不要）</span> " : "") + "<a href='" + esc(p.url) + "' target='_blank' rel='noopener noreferrer' style='word-break:break-all'>" + esc(p.url) + "</a></td></tr>";
+      }).join("");
       // AirHost 側で埋まっている日（他の予約サイト経由の予約など）
       var DOW = ["日", "月", "火", "水", "木", "金", "土"];
       var dj = function (ymd) { var t = new Date(ymd + "T00:00:00Z"); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + "（" + DOW[t.getUTCDay()] + "）"; };
@@ -195,7 +213,7 @@
     call("/orders").then(function (d) {
       if (!d.ok) return;
       var st = d.status || {};
-      $("goods-status").innerHTML = "販売: <b>" + (st.open ? "一般に販売中" : st.mode === "test" ? "準備中（確認用URL /goods/?preview からだけ注文できます）" : "準備中") + "</b>　決済: <b>" + (st.mode === "live" ? "本番" : "テスト環境") + "</b>　決済手段: <b>" + esc((st.payTypes || []).join("・").replace("Card", "カード").replace("Paypay", "PayPay")) + "</b>";
+      $("goods-status").innerHTML = "販売: <b>" + (st.open ? "一般に販売中" : "準備中（上の確認用URLからだけ注文できます）") + "</b>　決済: <b>" + (st.mode === "live" ? "本番" : "テスト環境") + "</b>　決済手段: <b>" + esc((st.payTypes || []).join("・")) + "</b>";
       var when = function (ms) { if (!ms) return ""; var t = new Date(ms + 9 * 3600000); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + " " + t.getUTCHours() + ":" + ("0" + t.getUTCMinutes()).slice(-2); };
       var yen = function (n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "円"; };
       var LB = { confirmed: "決済済み", pending: "決済待ち", canceled: "取り消し" };
