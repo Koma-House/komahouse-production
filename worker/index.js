@@ -662,11 +662,11 @@ export class BookingStore extends DurableObject {
     };
     try {
       for (const t of ["Card", "Googlepay", "Amazonpay"]) {
-        note(`list-${t}`, await this.fincode("GET", `/v1/payments?pay_type=${t}&limit=1`));
+        note(`list-${t}`, await this.fincode("GET", `/v1/payments?pay_type=${t}`));
         if (this.metaGet(`shop_id_${c.FINCODE_ENV}`)) break;
       }
       // 決済が1件もないショップでは、実行しない決済登録（1円・請求は発生しない）を1件作ってショップIDを得る
-      if (!this.metaGet(`shop_id_${c.FINCODE_ENV}`)) note("regist", await this.fincode("POST", "/v1/payments", { id: `SHOPID${randomString(12)}`, pay_type: "Googlepay", job_code: "CAPTURE", amount: "1", client_field_1: "ショップIDの確認用（決済は行いません）" }));
+      if (!this.metaGet(`shop_id_${c.FINCODE_ENV}`)) note("regist", await this.fincode("POST", "/v1/payments", { id: `SHOPID${randomString(12)}`, pay_type: "Googlepay", job_code: "CAPTURE", amount: "1", tds_type: "2", tds2_type: "2", client_field_1: "ショップIDの確認用（決済は行いません）" }));
     } catch (err) { steps.push(`error:${String(err && err.message ? err.message : err).slice(0, 80)}`); console.error("shop id lookup failed", err); }
     this.metaSet("shop_id_diag", steps.join(" ").slice(0, 400));
   }
