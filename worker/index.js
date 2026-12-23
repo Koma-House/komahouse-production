@@ -587,6 +587,14 @@ export class BookingStore extends DurableObject {
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/dayuse\/api/, "").replace(/\/$/, "") || "/";
     try {
+      // /.well-known/ への取得の記録（内部からだけ書ける）と、その確認用の表示
+      if (path === "/_probe" && request.method === "POST" && url.hostname === "internal") {
+        const log = JSON.parse(this.metaGet("probe_log") || "[]");
+        log.unshift(await request.json());
+        this.metaSet("probe_log", JSON.stringify(log.slice(0, 30)));
+        return json({ ok: true });
+      }
+      if (path === "/probe-log" && request.method === "GET") return json({ ok: true, now: Date.now(), log: JSON.parse(this.metaGet("probe_log") || "[]") });
       if (path === "/availability" && request.method === "GET") return await this.handleAvailability(url);
       if (path === "/stay" && request.method === "GET") return await this.handleStay(url);
       if (path === "/book" && request.method === "POST") return await this.handleBook(request);
@@ -2296,12 +2304,29 @@ export class BookingStore extends DurableObject {
 }
 
 // ---------------------------------------------------------------- エントリ
+// Apple Pay のドメイン認証ファイル（Apple がこの場所を見に来る）
+const APPLE_ASSOCIATION = "/.well-known/apple-developer-merchantid-domain-association.txt";
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const stub = () => env.BOOKINGS.get(env.BOOKINGS.idFromName("koma-house"));
     if (url.pathname.startsWith("/dayuse/api/")) {
-      const stub = env.BOOKINGS.get(env.BOOKINGS.idFromName("koma-house"));
-      return stub.fetch(request);
+      if (url.pathname.startsWith("/dayuse/api/_")) return new Response("Not found", { status: 404 }); // 内部用
+      return stub().fetch(request);
+    }
+    if (url.pathname.startsWith("/.well-known/")) {
+      // 拡張子なしで取りに来た場合も同じファイルを返す。認証がうまくいかないときに確かめられるよう、どう取りに来たかを記録する（IPアドレスは残さない）
+      const isAssoc = url.pathname === APPLE_ASSOCIATION || url.pathname === APPLE_ASSOCIATION.replace(/\.txt$/, "");
+      const res = await env.ASSETS.fetch(isAssoc ? new Request(new URL(APPLE_ASSOCIATION, url), { method: request.method === "HEAD" ? "HEAD" : "GET" }) : request);
+      try {
+        const cf = request.cf || {};
+        await stub().fetch(new Request("https://internal/dayuse/api/_probe", {
+          method: "POST",
+          body: JSON.stringify({ t: Date.now(), method: request.method, path: url.pathname.slice(0, 120), status: res.status, ua: (request.headers.get("user-agent") || "").slice(0, 120), org: String(cf.asOrganization || "").slice(0, 60), asn: cf.asn || null, country: cf.country || "", tls: cf.tlsVersion || "", http: cf.httpProtocol || "" }),
+        }));
+      } catch (err) { console.error("probe log failed", err); }
+      return res;
     }
     return env.ASSETS.fetch(request);
   },
