@@ -44,8 +44,11 @@
 //   それ以外のときは、確認用URLからだけ予約・注文できる。テスト環境では ?preview、
 //   本番環境では ?preview=<合言葉>（管理ページに表示。合言葉が合わない予約・注文はサーバー側で断る）。
 //
-// 決済手段（PAY_TYPES / GOODS_PAY_TYPES）: Card（クレジットカード）・Amazonpay（Amazon Pay）・Paypay。
-//   複数指定して決済画面を開けなかったときは、カードだけでやり直す。
+// 決済手段（PAY_TYPES / GOODS_PAY_TYPES）: Card（クレジットカード）・Amazonpay（Amazon Pay）・Paypay・Googlepay（Google Pay）。
+//   カード・Amazon Pay・PayPay は fincode の決済画面（リダイレクト型）で支払う。複数指定して決済画面を開けなかったときは、カードだけでやり直す。
+//   Google Pay は fincode の決済画面では使えないため、予約・注文ページに Google Pay ボタンを出し、
+//   ブラウザで受け取ったトークンを fincode の「決済登録 → 決済実行」に渡す（3Dセキュア認証は fincode の画面で行い、戻り先で確定する）。
+//   本番環境では、Google の販売者ID（GOOGLE_PAY_MERCHANT_ID）と、Google の承認後に GOOGLE_PAY_LIVE=1 が必要。
 import { DurableObject } from "cloudflare:workers";
 
 // ---------------------------------------------------------------- 設定
@@ -117,7 +120,10 @@ const HOLIDAYS = new Set([
   "2028-09-22", "2028-10-09", "2028-11-03", "2028-11-23",
 ]);
 
-const PAY_LABELS = { Card: "クレジットカード", Amazonpay: "Amazon Pay", Paypay: "PayPay" };
+const PAY_LABELS = { Card: "クレジットカード", Amazonpay: "Amazon Pay", Paypay: "PayPay", Googlepay: "Google Pay" };
+// fincode の決済画面（リダイレクト型）で選べる決済手段
+const SESSION_TYPES = ["Card", "Amazonpay", "Paypay"];
+const sessionTypes = (types) => { const t = types.filter((x) => SESSION_TYPES.includes(x)); return t.length ? t : ["Card"]; };
 
 // Amazon Pay に渡す配送先（グッズ）。都道府県と、それ以降を1行60バイトまでの最大3行に分ける。分けられないときは null（配送先を渡さずに決済する）
 const PREFECTURES = "北海道|青森県|岩手県|宮城県|秋田県|山形県|福島県|茨城県|栃木県|群馬県|埼玉県|千葉県|東京都|神奈川県|新潟県|富山県|石川県|福井県|山梨県|長野県|岐阜県|静岡県|愛知県|三重県|滋賀県|京都府|大阪府|兵庫県|奈良県|和歌山県|鳥取県|島根県|岡山県|広島県|山口県|徳島県|香川県|愛媛県|高知県|福岡県|佐賀県|長崎県|熊本県|大分県|宮崎県|鹿児島県|沖縄県";
@@ -164,6 +170,8 @@ function config(env) {
   c.GOODS_PAY_TYPES = payTypes(env.GOODS_PAY_TYPES);
   // 一般に受け付けるもの（"1" にしたものだけ。本番環境のときに有効）
   const flag = (k) => env[k] === "1" || env[k] === "true";
+  c.GOOGLE_PAY_MERCHANT_ID = String(env.GOOGLE_PAY_MERCHANT_ID || "").trim(); // Google の販売者ID（本番環境で必要）
+  c.GOOGLE_PAY_LIVE = flag("GOOGLE_PAY_LIVE"); // Google の承認が下りたら 1 にする（本番環境で Google Pay を出す）
   c.GOODS_OPEN = flag("GOODS_OPEN");
   c.DAYUSE_OPEN = flag("DAYUSE_OPEN");
   c.STAY_OPEN = flag("STAY_OPEN");
@@ -590,7 +598,7 @@ export class BookingStore extends DurableObject {
       if (path === "/roster") return await this.handleRoster(url, request);
       if (path === "/pets" && request.method === "POST") return await this.handlePets(url, request);
       if (path === "/pets/file" && request.method === "POST") return await this.handlePetFile(url, request);
-      if (path === "/goods" && request.method === "GET") return this.handleGoodsInfo(url);
+      if (path === "/goods" && request.method === "GET") return await this.handleGoodsInfo(url);
       if (path === "/goods/order" && request.method === "POST") return await this.handleGoodsOrder(request);
       if (path === "/goods/order" && request.method === "GET") return await this.handleGoodsOrderView(url);
       if (path === "/goods/return") return await this.handleGoodsReturn(url, false);
@@ -624,13 +632,83 @@ export class BookingStore extends DurableObject {
     });
     let data = null;
     try { data = await res.json(); } catch (_) { /* 本文なし */ }
+    const shop = data && (data.shop_id || (Array.isArray(data.list) && data.list[0] && data.list[0].shop_id));
+    if (res.ok && typeof shop === "string" && /^s_[\w-]{1,40}$/.test(shop)) this.metaSet(`shop_id_${this.cfg.FINCODE_ENV}`, shop);
     return { status: res.status, ok: res.ok, data };
+  }
+
+  metaGet(key) { const row = this.sql.exec("SELECT value FROM meta WHERE key=?", key).toArray()[0]; return row ? row.value : null; }
+  metaSet(key, value) { this.sql.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, String(value)); }
+
+  // ---- Google Pay
+  // Google Pay のトークンは fincode のショップID宛てに作るので、ショップIDが要る。fincode の応答から覚えておき、まだ分からなければ決済の一覧から調べる（10分に1回まで）
+  async ensureShopId() {
+    const c = this.cfg;
+    if (![...c.PAY_TYPES, ...c.GOODS_PAY_TYPES].includes("Googlepay") || !this.env.FINCODE_SECRET_KEY) return;
+    if (this.metaGet(`shop_id_${c.FINCODE_ENV}`)) return;
+    const tried = Number(this.metaGet("shop_id_tried") || 0);
+    if (Date.now() - tried < 600000) return;
+    this.metaSet("shop_id_tried", Date.now());
+    try {
+      for (const t of ["Card", "Googlepay", "Amazonpay"]) {
+        await this.fincode("GET", `/v1/payments?pay_type=${t}&limit=1`);
+        if (this.metaGet(`shop_id_${c.FINCODE_ENV}`)) return;
+      }
+      // 決済が1件もないショップでは、実行しない決済登録（1円・請求は発生しない）を1件作ってショップIDを得る
+      await this.fincode("POST", "/v1/payments", { id: `SHOPID${randomString(12)}`, pay_type: "Googlepay", job_code: "CAPTURE", amount: "1", client_field_1: "ショップIDの確認用（決済は行いません）" });
+    } catch (err) { console.error("shop id lookup failed", err); }
+  }
+  // ページに渡す Google Pay の設定。使えないときは null
+  googlePayConfig(types) {
+    const c = this.cfg;
+    if (!types.includes("Googlepay")) return null;
+    const shop = this.metaGet(`shop_id_${c.FINCODE_ENV}`);
+    if (!shop) return null;
+    const live = c.FINCODE_ENV === "live";
+    if (live && !(c.GOOGLE_PAY_LIVE && c.GOOGLE_PAY_MERCHANT_ID)) return null;
+    return {
+      environment: live ? "PRODUCTION" : "TEST", gateway: "fincode", gatewayMerchantId: shop,
+      merchantId: live ? c.GOOGLE_PAY_MERCHANT_ID : undefined, merchantName: "KOMA HOUSE",
+      networks: ["VISA", "MASTERCARD", "JCB", "AMEX", "DISCOVER"],
+    };
+  }
+  // いま実際に使える決済手段の表示名（Google Pay は、使える状態のときだけ）
+  payLabels(types) { return types.filter((t) => t !== "Googlepay" || this.googlePayConfig(types)).map((t) => PAY_LABELS[t]); }
+  googlePayStatus() {
+    const c = this.cfg, live = c.FINCODE_ENV === "live";
+    const on = [...c.PAY_TYPES, ...c.GOODS_PAY_TYPES].includes("Googlepay");
+    return { on, shopId: Boolean(this.metaGet(`shop_id_${c.FINCODE_ENV}`)), merchantId: Boolean(c.GOOGLE_PAY_MERCHANT_ID), liveFlag: c.GOOGLE_PAY_LIVE, usable: Boolean(this.googlePayConfig(on ? ["Googlepay"] : [])), env: live ? "PRODUCTION" : "TEST" };
+  }
+  // Google Pay のトークンで決済する。3Dセキュア認証が要るときは、移動先のURLを返す。
+  // 戻り値: { ok: true, redirect } | { ok: false, message }
+  async payWithGoogle({ id, amount, gpToken, fields, returnUrl, failUrl }) {
+    const fail = (r, where) => {
+      console.error("google pay failed", where, r && r.status, r && JSON.stringify(r.data));
+      return { ok: false, message: "Google Pay でのお支払いを完了できませんでした。カードの状況をご確認いただくか、別のお支払い方法をお試しください。" };
+    };
+    let reg;
+    try {
+      reg = await this.fincode("POST", "/v1/payments", { id, pay_type: "Googlepay", job_code: "CAPTURE", amount: String(amount), tds_type: "2", tds2_type: "2", td_tenant_name: "KOMA HOUSE", ...fields });
+    } catch (err) { return fail({ status: 0, data: String(err) }, "regist"); }
+    if (!reg.ok || !reg.data || !reg.data.access_id) return fail(reg, "regist");
+    let ex;
+    try {
+      ex = await this.fincode("PUT", `/v1/payments/${encodeURIComponent(id)}`, { pay_type: "Googlepay", access_id: reg.data.access_id, token: gpToken, method: "1", return_url: returnUrl, return_url_on_failure: failUrl });
+    } catch (err) { return fail({ status: 0, data: String(err) }, "exec"); }
+    if (!ex.ok || !ex.data) return fail(ex, "exec");
+    if (ex.data.redirect_url) return { ok: true, redirect: ex.data.redirect_url };
+    if (ex.data.status === "CAPTURED" || ex.data.status === "AUTHORIZED") return { ok: true, redirect: returnUrl };
+    return fail(ex, "exec-status");
   }
 
   // 決済済みかを fincode に問い合わせる。 'paid' | 'unpaid' | 'unknown'（通信失敗など）
   async paymentState(b, payTypes = this.cfg.PAY_TYPES) {
     let unknown = false, processing = false;
-    for (const payType of payTypes) {
+    // Google Pay で支払った予約は Google Pay の決済だけを見る。それ以外は、決済画面で選べる決済手段を順に見る
+    const types = b.pay_type === "Googlepay" ? ["Googlepay"] : sessionTypes(payTypes);
+    // 3Dセキュア認証や支払いの承認の途中でやめた決済は、仮押さえの期限から30分たったら未払いとして扱う（日付を空ける）
+    const abandoned = Boolean(b.expires_at) && Date.now() > b.expires_at + 30 * 60000;
+    for (const payType of types) {
       let r;
       try {
         r = await this.fincode("GET", `/v1/payments/${encodeURIComponent(b.id)}?pay_type=${payType}`);
@@ -640,7 +718,7 @@ export class BookingStore extends DurableObject {
         if ((st === "CAPTURED" || st === "AUTHORIZED") && Number(r.data.amount) === Number(b.amount)) return { state: "paid", payType };
         // Amazon Pay は、購入者が支払いを承認したあと売上確定までに時間がかかることがある（AWAITING_PAYMENT_APPROVAL）
         if (st === "AWAITING_PAYMENT_APPROVAL") { unknown = true; processing = true; }
-        if (st === "AWAITING_CUSTOMER_PAYMENT" || st === "AUTHENTICATED") unknown = true;
+        if ((st === "AWAITING_CUSTOMER_PAYMENT" || st === "AUTHENTICATED") && !abandoned) unknown = true;
       } else if (r.status >= 500 || r.status === 429 || r.status === 401 || r.status === 403) {
         unknown = true;
       }
@@ -1295,7 +1373,7 @@ export class BookingStore extends DurableObject {
       startHour: c.START_HOUR, endHour: c.END_HOUR, priceWeekday: c.PRICE_WEEKDAY, priceHoliday: c.PRICE_HOLIDAY,
       earlyPerHour: c.EARLY_PER_HOUR, earlyMaxHours: c.EARLY_MAX_HOURS, windowDays: c.WINDOW_DAYS,
       minLeadDays: c.MIN_LEAD_DAYS, refundDays: c.REFUND_DAYS, maxGuests: c.MAX_GUESTS, mode: c.FINCODE_ENV,
-      payLabels: c.PAY_TYPES.map((t) => PAY_LABELS[t]),
+      payLabels: this.payLabels(c.PAY_TYPES), googlePay: this.googlePayConfig(c.PAY_TYPES),
       petFee: c.PET_FEE, petFeeLarge: c.PET_FEE_LARGE, petMax: c.PET_MAX, petLargeMax: c.PET_LARGE_MAX,
       stay: {
         checkinHour: c.STAY_CHECKIN_HOUR, checkoutHour: c.STAY_CHECKOUT_HOUR, maxGuests: c.STAY_MAX_GUESTS, maxNights: c.STAY_MAX_NIGHTS,
@@ -1310,6 +1388,7 @@ export class BookingStore extends DurableObject {
   async handleAvailability(url) {
     const access = this.access("dayuse", url.searchParams.get("preview"));
     if (!this.ready()) return json({ ok: true, ready: false, access, config: this.publicConfig(), days: [] });
+    await this.ensureShopId();
     await this.sweep();
     await this.ensureMailScheduled();
     try {
@@ -1353,6 +1432,7 @@ export class BookingStore extends DurableObject {
   async handleStay(url) {
     const access = this.access("stay", url.searchParams.get("preview"));
     if (!this.env.AIRHOST_ICAL_URL) return json({ ok: true, ready: false, bookable: false, access, config: this.publicConfig(), nights: [] });
+    await this.ensureShopId();
     await this.sweep();
     await this.ensureMailScheduled();
     try {
@@ -1405,6 +1485,11 @@ export class BookingStore extends DurableObject {
     }
     if (body.agree !== true) errors.agree = "利用規約・キャンセル規定への同意が必要です。";
     if (Object.keys(errors).length) return json({ ok: false, error: "validation", errors, message: "入力内容を確認してください。" }, 400);
+    // Google Pay で支払う場合（ページの Google Pay ボタンから。トークンと、画面に出ていた金額が届く）
+    const gpay = body.pay === "googlepay";
+    if (gpay && (!this.googlePayConfig(c.PAY_TYPES) || typeof body.gpToken !== "string" || body.gpToken.length < 10 || body.gpToken.length > 20000 || !Number.isInteger(Number(body.amount)))) {
+      return json({ ok: false, error: "gpay_unavailable", message: "Google Pay でのお支払いを開始できませんでした。「お支払いへ進む」からお手続きください。" }, 400);
+    }
 
     await this.sweep(true);
 
@@ -1451,7 +1536,7 @@ export class BookingStore extends DurableObject {
     const token = randomString(32, "0123456789abcdef");
     const amount = stay ? stayQuote(date, nights, guests, today, c, petsSmall, petsLarge, early).total : priceFor(date, early, c, petsSmall, petsLarge);
     // 宿泊は、画面に出ていた金額と違うとき（日付が変わって早期予約の割増が外れた等）は、決済に進めずに知らせる
-    if (stay && body.amount !== undefined && Number(body.amount) !== amount) {
+    if ((stay || gpay) && body.amount !== undefined && Number(body.amount) !== amount) {
       return json({ ok: false, error: "price_changed", amount, message: `料金が更新されました（${yen(amount)}円）。内容をご確認のうえ、もう一度お進みください。` }, 409);
     }
     const expiresAt = now + c.HOLD_MINUTES * 60000;
@@ -1471,6 +1556,20 @@ export class BookingStore extends DurableObject {
 
     const startHour = c.START_HOUR - early;
     const q = `b=${id}&k=${token}`;
+    const field1 = stay ? `宿泊 ${date} から${nights}泊${early ? ` IN ${c.STAY_CHECKIN_HOUR - early}:00` : ""}` : `日帰り ${date} ${startHour}:00-${c.END_HOUR}:00`;
+    const field2 = `${name} / ${guests}名${petsSmall + petsLarge ? ` / 犬${petsSmall + petsLarge}頭` : ""}`.slice(0, 100);
+    if (gpay) {
+      this.sql.exec("UPDATE bookings SET pay_type='Googlepay' WHERE id=?", id);
+      const r = await this.payWithGoogle({
+        id, amount, gpToken: body.gpToken, fields: { client_field_1: field1, client_field_2: field2, client_field_3: phone },
+        returnUrl: `${c.SITE_ORIGIN}/dayuse/api/return?${q}`, failUrl: `${c.SITE_ORIGIN}/dayuse/api/cancel?${q}&f=1`,
+      });
+      if (!r.ok) {
+        this.sql.exec("UPDATE bookings SET status='failed' WHERE id=? AND status='pending'", id);
+        return json({ ok: false, error: "payment_failed", message: r.message }, 402);
+      }
+      return json({ ok: true, id, redirect: r.redirect, amount });
+    }
     const build = (types, amazon) => this.payParams({
       success_url: `${c.SITE_ORIGIN}/dayuse/api/return?${q}`,
       cancel_url: `${c.SITE_ORIGIN}/dayuse/api/cancel?${q}`,
@@ -1484,13 +1583,13 @@ export class BookingStore extends DurableObject {
         pay_type: types,
         amount: String(amount),
         order_id: id,
-        client_field_1: stay ? `宿泊 ${date} から${nights}泊${early ? ` IN ${c.STAY_CHECKIN_HOUR - early}:00` : ""}` : `日帰り ${date} ${startHour}:00-${c.END_HOUR}:00`,
-        client_field_2: `${name} / ${guests}名${petsSmall + petsLarge ? ` / 犬${petsSmall + petsLarge}頭` : ""}`.slice(0, 100),
+        client_field_1: field1,
+        client_field_2: field2,
         client_field_3: phone,
       },
     }, types, `KOMA HOUSE ${stay ? "宿泊" : "日帰り"} ${date}`, amazon);
 
-    const r = await this.openSession(build, c.PAY_TYPES);
+    const r = await this.openSession(build, sessionTypes(c.PAY_TYPES));
     if (!r.ok || !r.data || !r.data.link_url) {
       this.sql.exec("UPDATE bookings SET status='failed' WHERE id=?", id);
       return json({ ok: false, error: "payment_unavailable", message: "決済画面を開けませんでした。時間をおいてお試しください。" }, 502);
@@ -1535,7 +1634,8 @@ export class BookingStore extends DurableObject {
     // 支払いは承認済みで確定の反映を待っているときは、中止の扱いにしない（日付の仮押さえも外さない）
     if (st === "pending" && info.processing) return redirect(`${base}?pay=processing&${q}${pq ? `&${pq}` : ""}`);
     if (st === "pending") this.sql.exec("UPDATE bookings SET status='released' WHERE id=? AND status='pending'", b.id);
-    return redirect(`${base}?pay=canceled${pq ? `&${pq}` : ""}`);
+    // f=1: 3Dセキュア認証や決済に失敗して戻ってきたとき（Google Pay）
+    return redirect(`${base}?pay=${url.searchParams.get("f") === "1" ? "failed" : "canceled"}${pq ? `&${pq}` : ""}`);
   }
 
   async handleBooking(url) {
@@ -1821,11 +1921,12 @@ export class BookingStore extends DurableObject {
     return `/goods/${path}${q ? `?${q}` : ""}`;
   }
 
-  handleGoodsInfo(url) {
+  async handleGoodsInfo(url) {
     const c = this.cfg;
+    await this.ensureShopId();
     return json({
       ok: true, ready: this.goodsReady(), mode: c.FINCODE_ENV, open: this.isOpen("goods"), access: this.access("goods", url.searchParams.get("preview")),
-      payLabels: c.GOODS_PAY_TYPES.map((t) => PAY_LABELS[t]),
+      payLabels: this.payLabels(c.GOODS_PAY_TYPES), googlePay: this.googlePayConfig(c.GOODS_PAY_TYPES),
       item: { ...GOODS_ITEM, price: c.GOODS_PRICE, shipping: c.GOODS_SHIPPING, freeShippingQty: c.GOODS_FREE_SHIPPING_QTY, maxQty: c.GOODS_MAX_QTY },
     });
   }
@@ -1874,6 +1975,10 @@ export class BookingStore extends DurableObject {
     if (address.length < 5 || address.length > 200) errors.address = "ご住所を入力してください。";
     if (body.agree !== true) errors.agree = "特定商取引法に基づく表記・プライバシーポリシーへの同意が必要です。";
     if (Object.keys(errors).length) return json({ ok: false, error: "validation", errors, message: "入力内容を確認してください。" }, 400);
+    const gpay = body.pay === "googlepay";
+    if (gpay && (!this.googlePayConfig(c.GOODS_PAY_TYPES) || typeof body.gpToken !== "string" || body.gpToken.length < 10 || body.gpToken.length > 20000 || !Number.isInteger(Number(body.amount)))) {
+      return json({ ok: false, error: "gpay_unavailable", message: "Google Pay でのお支払いを開始できませんでした。「お支払いへ進む」からお手続きください。" }, 400);
+    }
 
     const quote = this.goodsQuote(qty);
     // 画面に出ていた金額と違うとき（価格の改定など）は、決済に進めずに知らせる
@@ -1903,6 +2008,18 @@ export class BookingStore extends DurableObject {
     );
 
     const q = `b=${id}&k=${token}`;
+    if (gpay) {
+      this.sql.exec("UPDATE orders SET pay_type='Googlepay' WHERE id=?", id);
+      const r = await this.payWithGoogle({
+        id, amount: quote.total, gpToken: body.gpToken, fields: { client_field_1: `グッズ サウナポンチョ ×${qty}`, client_field_2: name.slice(0, 100), client_field_3: phone },
+        returnUrl: `${c.SITE_ORIGIN}/dayuse/api/goods/return?${q}`, failUrl: `${c.SITE_ORIGIN}/dayuse/api/goods/cancel?${q}&f=1`,
+      });
+      if (!r.ok) {
+        this.sql.exec("UPDATE orders SET status='failed' WHERE id=? AND status='pending'", id);
+        return json({ ok: false, error: "payment_failed", message: r.message }, 402);
+      }
+      return json({ ok: true, id, redirect: r.redirect, amount: quote.total });
+    }
     const build = (types, amazon) => this.payParams({
         success_url: `${c.SITE_ORIGIN}/dayuse/api/goods/return?${q}`,
         cancel_url: `${c.SITE_ORIGIN}/dayuse/api/goods/cancel?${q}`,
@@ -1922,7 +2039,7 @@ export class BookingStore extends DurableObject {
         },
       }, types, "KOMA HOUSE サウナポンチョ", amazon);
     // Amazon Pay には、配送する商品として配送先を渡す（渡せない住所のときは、配送先なしで決済する）
-    const r = await this.openSession(build, c.GOODS_PAY_TYPES, { email: c.GOODS_EMAIL, shipping: amazonShipping({ name, phone, zip, address }) });
+    const r = await this.openSession(build, sessionTypes(c.GOODS_PAY_TYPES), { email: c.GOODS_EMAIL, shipping: amazonShipping({ name, phone, zip, address }) });
     if (!r.ok || !r.data || !r.data.link_url) {
       this.sql.exec("UPDATE orders SET status='failed' WHERE id=?", id);
       return json({ ok: false, error: "payment_unavailable", message: "決済画面を開けませんでした。時間をおいてお試しください。" }, 502);
@@ -1945,7 +2062,7 @@ export class BookingStore extends DurableObject {
     if (st === "confirmed") return redirect(this.goodsPage("thanks/", q));
     if (canceled && !(st === "pending" && info.processing)) {
       if (st === "pending") this.sql.exec("UPDATE orders SET status='released' WHERE id=? AND status='pending'", o.id);
-      return redirect(this.goodsPage("", "pay=canceled"));
+      return redirect(this.goodsPage("", url.searchParams.get("f") === "1" ? "pay=failed" : "pay=canceled"));
     }
     return redirect(this.goodsPage("", `pay=${info.processing ? "processing" : "pending"}&${q}`));
   }
@@ -2044,10 +2161,11 @@ export class BookingStore extends DurableObject {
     const auth = request.headers.get("authorization") || "";
     if (!this.env.ADMIN_TOKEN || !safeEqual(auth, `Bearer ${this.env.ADMIN_TOKEN}`)) return json({ ok: false, error: "unauthorized" }, 401);
     if (path === "/admin/orders" && request.method === "GET") {
+      await this.ensureShopId();
       await this.sweep(true);
       await this.ensureMailScheduled();
       const rows = this.sql.exec("SELECT id,status,item,qty,unit_price,shipping,amount,name,email,phone,zip,address,note,pay_type,created_at,confirmed_at,canceled_at,shipped_at,mail_at,mail_attempts,mail_error FROM orders WHERE status IN ('confirmed','pending','canceled') ORDER BY created_at DESC LIMIT 300").toArray();
-      return json({ ok: true, orders: rows, item: GOODS_ITEM, status: { ready: this.goodsReady(), mode: this.cfg.FINCODE_ENV, open: this.isOpen("goods"), payTypes: this.cfg.GOODS_PAY_TYPES.map((t) => PAY_LABELS[t]) } });
+      return json({ ok: true, orders: rows, item: GOODS_ITEM, status: { ready: this.goodsReady(), mode: this.cfg.FINCODE_ENV, open: this.isOpen("goods"), payTypes: this.payLabels(this.cfg.GOODS_PAY_TYPES) } });
     }
     if (path.startsWith("/admin/orders/") && request.method === "POST") {
       let body;
@@ -2073,6 +2191,7 @@ export class BookingStore extends DurableObject {
       return json({ ok: false, error: "not_found" }, 404);
     }
     if (path === "/admin/bookings" && request.method === "GET") {
+      await this.ensureShopId();
       await this.sweep(true);
       await this.ensureMailScheduled();
       const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,pet_done_at,pet_mode,precheck_r1_at,precheck_r2_at,precheck_alert_at,checkin_mail_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count,(SELECT COUNT(*) FROM pet_files f WHERE f.booking_id=bookings.id) AS pet_files FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
@@ -2084,7 +2203,7 @@ export class BookingStore extends DurableObject {
           airhost = events.filter((e) => e.end >= todayJst()).length;
         }
       } catch (_) { airhost = "error"; }
-      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, keyEnv: this.cfg.KEY_ENV, payTypes: this.cfg.PAY_TYPES.map((t) => PAY_LABELS[t]), publish: this.publishStatus(), airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
+      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, keyEnv: this.cfg.KEY_ENV, payTypes: this.payLabels(this.cfg.PAY_TYPES), publish: this.publishStatus(), googlePay: this.googlePayStatus(), airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
     }
     if (path === "/admin/roster" && request.method === "GET") {
       const b = this.get(new URL(request.url).searchParams.get("id") || "");

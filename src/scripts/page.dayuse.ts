@@ -1,4 +1,5 @@
 // 日帰り予約ページ（/dayuse/）の空き状況カレンダーと予約フォーム
+import { mountGooglePay, type GooglePayConfig } from "./googlepay";
 type Day = { date: string; dow: number; holidayRate: boolean; price: number; status: "open" | "full" | "closed" | "upcoming"; opensOn?: string };
 type Config = {
   startHour: number;
@@ -11,6 +12,7 @@ type Config = {
   petFeeLarge: number;
   petMax: number;
   petLargeMax: number;
+  googlePay?: GooglePayConfig | null;
 };
 
 const API = "/dayuse/api";
@@ -44,6 +46,8 @@ export async function dayuse_init() {
   const pay = params.get("pay");
   if (pay === "canceled") {
     showMessage("お支払いを中止しました。ご予約は確定していません。もう一度お手続きいただく場合は、下のカレンダーから日付をお選びください。");
+  } else if (pay === "failed") {
+    showMessage("お支払いを完了できませんでした。ご予約は確定していません。カードの状況をご確認いただくか、別のお支払い方法でもう一度お試しください。");
   } else if (pay === "conflict") {
     showMessage(`お支払いは完了しましたが、ご予約の確定ができませんでした。担当者よりご連絡いたします。お急ぎの場合は <a href="mailto:info@koma-house.com">info@koma-house.com</a> または<a href="https://lin.ee/tYnh42z" target="_blank" rel="noopener noreferrer">公式LINE</a>までご連絡ください。`);
   } else if ((pay === "pending" || pay === "processing") && params.get("b") && params.get("k")) {
@@ -196,6 +200,7 @@ export async function dayuse_init() {
   const petAgree = $<HTMLInputElement>("du-agree-pet")!;
   const breakdown = $("du-breakdown")!;
 
+  let amount = 0; // 画面に出している合計（Google Pay の支払いシートに出す金額）
   function updateTotal() {
     if (!selected || !config) return;
     const hours = Number(early.value);
@@ -203,6 +208,7 @@ export async function dayuse_init() {
     const ps = Number(petsSmall.value), pl = Number(petsLarge.value);
     const earlyFee = hours * config.earlyPerHour;
     const petFee = ps * config.petFee + pl * config.petFeeLarge;
+    amount = selected.price + earlyFee + petFee;
     dateOut.textContent = `${dateLabel(selected)} ${start}:00〜${config.endHour}:00`;
     total.textContent = yen(selected.price + earlyFee + petFee);
     const parts = [`基本料金 ${yen(selected.price)}`];
@@ -231,11 +237,11 @@ export async function dayuse_init() {
     });
   }
 
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
+  // 予約を送信する。extra は Google Pay で支払うときの追加項目（トークン・金額）
+  async function send(extra: Record<string, unknown> = {}) {
     if (!selected) return;
     setErrors({});
-    const fd = new FormData(form);
+    const fd = new FormData(form!);
     const payload = {
       date: selected.date,
       earlyHours: Number(fd.get("earlyHours")),
@@ -250,6 +256,7 @@ export async function dayuse_init() {
       note: String(fd.get("note") ?? "").trim(),
       agree: $<HTMLInputElement>("du-agree")!.checked,
       preview: preview ?? undefined,
+      ...extra,
     };
     submit.disabled = true;
     const label = submit.textContent;
@@ -274,7 +281,41 @@ export async function dayuse_init() {
     }
     submit.disabled = false;
     submit.textContent = label;
+  }
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    void send();
   });
+
+  // Google Pay（使えるブラウザのときだけボタンを出す）
+  const gpayWrap = $("du-gpay-wrap"), gpayBox = $("du-gpay");
+  if (config && config.googlePay && gpayWrap && gpayBox) {
+    document.querySelectorAll("[data-gpay-on]").forEach((el) => el.classList.remove("js--none"));
+    const field = (name: string) => String(new FormData(form).get(name) ?? "").trim();
+    void mountGooglePay(gpayBox, config.googlePay, {
+      // 支払いシートを開く前に、その場で分かる入力の不備を知らせる（細かい確認は送信後にサーバーで行う）
+      amount: () => {
+        const errors: Record<string, string> = {};
+        if (!selected) errors.form = "ご利用日を選択してください。";
+        if (!field("name")) errors.name = "お名前を入力してください。";
+        if (!field("email")) errors.email = "メールアドレスを入力してください。";
+        if (!field("phone")) errors.phone = "電話番号を入力してください。";
+        if (!field("address")) errors.address = "ご住所を入力してください。";
+        if (Number(petsSmall.value) + Number(petsLarge.value) > 0 && !petAgree.checked) errors.pets = "ペット同伴規約への同意が必要です。";
+        if (!$<HTMLInputElement>("du-agree")!.checked) errors.agree = "利用規約・キャンセル規定への同意が必要です。";
+        if (Object.keys(errors).length) {
+          setErrors({ ...errors, form: errors.form ?? "入力内容をご確認ください。" });
+          return null;
+        }
+        setErrors({});
+        return amount;
+      },
+      onToken: (gpToken, amt) => send({ pay: "googlepay", gpToken, amount: amt }),
+      onError: (m) => setErrors({ form: m }),
+    }).then((shown) => {
+      if (shown) gpayWrap.classList.remove("js--none");
+    });
+  }
 }
 
 // 予約完了ページ（/dayuse/thanks/）

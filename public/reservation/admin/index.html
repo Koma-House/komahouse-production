@@ -151,6 +151,7 @@
         '<span class="chip' + (s.mode === "live" ? "" : " ng") + '">fincode: ' + (s.mode === "live" ? "本番環境（実際に決済されます）" : "テスト環境") + "</span>" +
         '<span class="chip' + (s.fincodeKey && s.keyEnv ? "" : " ng") + '">fincodeキー: ' + (!s.fincodeKey ? "未設定" : s.keyEnv === "live" ? "本番用" : s.keyEnv === "test" ? "テスト用" : "設定済み（種類を判別できません）") + "</span>" +
         '<span class="chip">決済手段: ' + esc((s.payTypes || []).join("・")) + "</span>" +
+        (s.googlePay && s.googlePay.on ? '<span class="chip' + (s.googlePay.usable ? "" : " ng") + '">Google Pay: ' + (s.googlePay.usable ? "利用可（" + (s.googlePay.env === "PRODUCTION" ? "本番" : "テスト") + "）" : !s.googlePay.shopId ? "準備中（fincode のショップIDを確認中）" : s.googlePay.env === "PRODUCTION" && !s.googlePay.liveFlag ? "本番は未開始（Google の承認待ち）" : "利用不可") + "</span>" : "") +
         '<span class="chip' + (s.airhostEvents === null || s.airhostEvents === "error" ? " ng" : "") + '">AirHost連携: ' + (s.airhostEvents === null ? "未設定" : s.airhostEvents === "error" ? "取得エラー" : "取得OK（今後の予約・ブロック " + s.airhostEvents + " 件）") + "</span>" +
         '<span class="chip' + (s.mail ? "" : " ng") + '">自動メール: ' + (s.mail ? "設定済み（前日メールは " + s.remindHour + ":00 に送信）" : "未設定") + "</span>" +
         '<span class="chip">通知: ' + (s.notify ? "設定済み" : "未設定") + "</span>";

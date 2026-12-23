@@ -1,5 +1,7 @@
 // 宿泊予約ページ（/stay/）。人数と日程を選ぶと料金を計算し、予約者情報を入力して決済（fincode）へ進む。
 // 料金はここでも計算して表示するが、決済する金額はサーバー（worker/index.js の stayQuote）が計算したものを使う。
+import { mountGooglePay, type GooglePayConfig } from "./googlepay";
+
 type Night = { date: string; dow: number; holiday: boolean; peak: boolean; seasonRate: number; status: "open" | "full" | "closed" | "upcoming"; earlyOk: boolean };
 type StayConfig = {
   checkinHour: number;
@@ -19,7 +21,7 @@ type StayConfig = {
   earlyMaxHours: number;
   earlyPerHour: number;
 };
-type Config = { mode: "test" | "live"; petFee: number; petFeeLarge: number; stay: StayConfig };
+type Config = { mode: "test" | "live"; petFee: number; petFeeLarge: number; stay: StayConfig; googlePay?: GooglePayConfig | null };
 type Line = { date: string; price: number; tags: string[] };
 
 const API = "/dayuse/api";
@@ -61,6 +63,8 @@ export async function stay_init() {
   const pay = params.get("pay");
   if (pay === "canceled") {
     showMessage("お支払いを中止しました。ご予約は確定していません。もう一度お手続きいただく場合は、下のカレンダーから日程をお選びください。");
+  } else if (pay === "failed") {
+    showMessage("お支払いを完了できませんでした。ご予約は確定していません。カードの状況をご確認いただくか、別のお支払い方法でもう一度お試しください。");
   } else if (pay === "conflict") {
     showMessage(`お支払いは完了しましたが、ご予約の確定ができませんでした。担当者よりご連絡いたします。お急ぎの場合は <a href="mailto:info@koma-house.com">info@koma-house.com</a> または<a href="https://lin.ee/tYnh42z" target="_blank" rel="noopener noreferrer">公式LINE</a>までご連絡ください。`);
   } else if ((pay === "pending" || pay === "processing") && params.get("b") && params.get("k")) {
@@ -365,11 +369,11 @@ export async function stay_init() {
     });
   }
 
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
+  // 予約を送信する。extra は Google Pay で支払うときの追加項目（トークン・金額）
+  async function send(extra: Record<string, unknown> = {}) {
     if (!checkIn || !checkOut) return;
     setErrors({});
-    const fd = new FormData(form);
+    const fd = new FormData(form!);
     const payload = {
       kind: "stay",
       date: checkIn,
@@ -387,6 +391,7 @@ export async function stay_init() {
       note: String(fd.get("note") ?? "").trim(),
       agree: $<HTMLInputElement>("st-agree")!.checked,
       preview: preview ?? undefined,
+      ...extra,
     };
     submit.disabled = true;
     const text = submit.textContent;
@@ -416,5 +421,39 @@ export async function stay_init() {
     }
     submit.disabled = false;
     submit.textContent = text;
+  }
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    void send();
   });
+
+  // Google Pay（使えるブラウザのときだけボタンを出す）
+  const gpayWrap = $("st-gpay-wrap"), gpayBox = $("st-gpay");
+  if (config && config.googlePay && gpayWrap && gpayBox) {
+    document.querySelectorAll("[data-gpay-on]").forEach((el) => el.classList.remove("js--none"));
+    const field = (name: string) => String(new FormData(form).get(name) ?? "").trim();
+    void mountGooglePay(gpayBox, config.googlePay, {
+      // 支払いシートを開く前に、その場で分かる入力の不備を知らせる（細かい確認は送信後にサーバーで行う）
+      amount: () => {
+        const errors: Record<string, string> = {};
+        if (!checkIn || !checkOut) errors.form = "ご宿泊の日程を選択してください。";
+        if (!field("name")) errors.name = "お名前を入力してください。";
+        if (!field("email")) errors.email = "メールアドレスを入力してください。";
+        if (!field("phone")) errors.phone = "電話番号を入力してください。";
+        if (!field("address")) errors.address = "ご住所を入力してください。";
+        if (Number(new FormData(form).get("petsSmall")) + Number(new FormData(form).get("petsLarge")) > 0 && !petAgree.checked) errors.pets = "ペット同伴規約への同意が必要です。";
+        if (!$<HTMLInputElement>("st-agree")!.checked) errors.agree = "利用規約・キャンセル規定への同意が必要です。";
+        if (Object.keys(errors).length) {
+          setErrors({ ...errors, form: errors.form ?? "入力内容をご確認ください。" });
+          return null;
+        }
+        setErrors({});
+        return amount;
+      },
+      onToken: (gpToken, amt) => send({ pay: "googlepay", gpToken, amount: amt }),
+      onError: (m) => setErrors({ form: m }),
+    }).then((shown) => {
+      if (shown) gpayWrap.classList.remove("js--none");
+    });
+  }
 }
