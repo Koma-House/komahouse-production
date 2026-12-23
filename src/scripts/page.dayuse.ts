@@ -1,4 +1,5 @@
 // 日帰り予約ページ（/dayuse/）の空き状況カレンダーと予約フォーム
+import { mountApplePay, type ApplePayConfig } from "./applepay";
 import { mountGooglePay, type GooglePayConfig } from "./googlepay";
 type Day = { date: string; dow: number; holidayRate: boolean; price: number; status: "open" | "full" | "closed" | "upcoming"; opensOn?: string };
 type Config = {
@@ -13,6 +14,7 @@ type Config = {
   petMax: number;
   petLargeMax: number;
   googlePay?: GooglePayConfig | null;
+  applePay?: ApplePayConfig | null;
 };
 
 const API = "/dayuse/api";
@@ -237,9 +239,10 @@ export async function dayuse_init() {
     });
   }
 
-  // 予約を送信する。extra は Google Pay で支払うときの追加項目（トークン・金額）
-  async function send(extra: Record<string, unknown> = {}) {
-    if (!selected) return;
+  // 予約を送信する。extra は Google Pay・Apple Pay で支払うときの追加項目（トークン・金額）。
+  // 成功したら移動先のURLを返す（go が false のときは移動せずに返すだけ。Apple Pay は支払いシートを閉じてから移動する）
+  async function send(extra: Record<string, unknown> = {}, go = true): Promise<string | null> {
+    if (!selected) return null;
     setErrors({});
     const fd = new FormData(form!);
     const payload = {
@@ -265,8 +268,12 @@ export async function dayuse_init() {
       const res = await fetch(`${API}/book`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
       const data = await res.json();
       if (data.ok && data.redirect) {
-        location.href = data.redirect;
-        return;
+        if (go) location.href = data.redirect;
+        else {
+          submit.disabled = false;
+          submit.textContent = label;
+        }
+        return data.redirect as string;
       }
       setErrors({ ...(data.errors ?? {}), form: data.errors ? "入力内容をご確認ください。" : (data.message ?? "エラーが発生しました。時間をおいてお試しください。") });
       if (data.error === "unavailable") {
@@ -281,40 +288,65 @@ export async function dayuse_init() {
     }
     submit.disabled = false;
     submit.textContent = label;
+    return null;
   }
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     void send();
   });
 
+  // 支払い方法の案内に、このページで使えるボタン決済の名前を出す
+  const wallets = [config && config.applePay ? "Apple Pay" : "", config && config.googlePay ? "Google Pay" : ""].filter(Boolean).join("・");
+  if (wallets) {
+    document.querySelectorAll<HTMLElement>("[data-wallet-note]").forEach((el) => {
+      el.textContent = `${wallets} が使える端末では、このページから ${wallets} でもお支払いいただけます。`;
+    });
+    document.querySelectorAll<HTMLElement>("[data-wallet-list]").forEach((el) => {
+      el.textContent = `（${wallets} もご利用いただけます）`;
+    });
+  }
+  // 支払いシートを開く前に、その場で分かる入力の不備を知らせる（細かい確認は送信後にサーバーで行う）。問題なければ金額を返す
+  const field = (name: string) => String(new FormData(form).get(name) ?? "").trim();
+  const walletAmount = (): number | null => {
+    const errors: Record<string, string> = {};
+    if (!selected) errors.form = "ご利用日を選択してください。";
+    if (!field("name")) errors.name = "お名前を入力してください。";
+    if (!field("email")) errors.email = "メールアドレスを入力してください。";
+    if (!field("phone")) errors.phone = "電話番号を入力してください。";
+    if (!field("address")) errors.address = "ご住所を入力してください。";
+    if (Number(petsSmall.value) + Number(petsLarge.value) > 0 && !petAgree.checked) errors.pets = "ペット同伴規約への同意が必要です。";
+    if (!$<HTMLInputElement>("du-agree")!.checked) errors.agree = "利用規約・キャンセル規定への同意が必要です。";
+    if (Object.keys(errors).length) {
+      setErrors({ ...errors, form: errors.form ?? "入力内容をご確認ください。" });
+      return null;
+    }
+    setErrors({});
+    return amount;
+  };
+
   // Google Pay（使えるブラウザのときだけボタンを出す）
   const gpayWrap = $("du-gpay-wrap"), gpayBox = $("du-gpay");
   if (config && config.googlePay && gpayWrap && gpayBox) {
-    document.querySelectorAll("[data-gpay-on]").forEach((el) => el.classList.remove("js--none"));
-    const field = (name: string) => String(new FormData(form).get(name) ?? "").trim();
     void mountGooglePay(gpayBox, config.googlePay, {
-      // 支払いシートを開く前に、その場で分かる入力の不備を知らせる（細かい確認は送信後にサーバーで行う）
-      amount: () => {
-        const errors: Record<string, string> = {};
-        if (!selected) errors.form = "ご利用日を選択してください。";
-        if (!field("name")) errors.name = "お名前を入力してください。";
-        if (!field("email")) errors.email = "メールアドレスを入力してください。";
-        if (!field("phone")) errors.phone = "電話番号を入力してください。";
-        if (!field("address")) errors.address = "ご住所を入力してください。";
-        if (Number(petsSmall.value) + Number(petsLarge.value) > 0 && !petAgree.checked) errors.pets = "ペット同伴規約への同意が必要です。";
-        if (!$<HTMLInputElement>("du-agree")!.checked) errors.agree = "利用規約・キャンセル規定への同意が必要です。";
-        if (Object.keys(errors).length) {
-          setErrors({ ...errors, form: errors.form ?? "入力内容をご確認ください。" });
-          return null;
-        }
-        setErrors({});
-        return amount;
+      amount: walletAmount,
+      onToken: async (gpToken, amt) => {
+        await send({ pay: "googlepay", gpToken, amount: amt });
       },
-      onToken: (gpToken, amt) => send({ pay: "googlepay", gpToken, amount: amt }),
       onError: (m) => setErrors({ form: m }),
     }).then((shown) => {
       if (shown) gpayWrap.classList.remove("js--none");
     });
+  }
+
+  // Apple Pay（使えるブラウザのときだけボタンを出す）
+  const apayBox = $("du-apay");
+  if (config && config.applePay && gpayWrap && apayBox) {
+    const shown = mountApplePay(apayBox, config.applePay, {
+      amount: walletAmount,
+      onToken: (gpToken, amt) => send({ pay: "applepay", gpToken, amount: amt }, false),
+      onError: (m) => setErrors({ form: m }),
+    });
+    if (shown) gpayWrap.classList.remove("js--none");
   }
 }
 

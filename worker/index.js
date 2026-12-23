@@ -49,6 +49,10 @@
 //   Google Pay は fincode の決済画面では使えないため、予約・注文ページに Google Pay ボタンを出し、
 //   ブラウザで受け取ったトークンを fincode の「決済登録 → 決済実行」に渡す（3Dセキュア認証は fincode の画面で行い、戻り先で確定する）。
 //   本番環境では、Google の販売者ID（GOOGLE_PAY_MERCHANT_ID）と、Google の承認後に GOOGLE_PAY_LIVE=1 が必要。
+//   Apple Pay（Applepay）も同じくページのボタンから受ける。Safari が支払いシートを開くときに求める「店舗の確認」は、
+//   /dayuse/api/applepay/validate が Apple に問い合わせて返す（Apple との通信には Merchant Identity 証明書が要る。
+//   証明書は Cloudflare に登録し、wrangler.jsonc の mtls_certificates で APPLE_PAY_CERT として結び付けている）。
+//   支払いシートで受け取ったトークンを fincode の「決済登録 → 決済実行」に渡す（Apple Pay は 3Dセキュア認証の画面を挟まない）。
 import { DurableObject } from "cloudflare:workers";
 
 // ---------------------------------------------------------------- 設定
@@ -120,7 +124,11 @@ const HOLIDAYS = new Set([
   "2028-09-22", "2028-10-09", "2028-11-03", "2028-11-23",
 ]);
 
-const PAY_LABELS = { Card: "クレジットカード", Amazonpay: "Amazon Pay", Paypay: "PayPay", Googlepay: "Google Pay" };
+const PAY_LABELS = { Card: "クレジットカード", Amazonpay: "Amazon Pay", Paypay: "PayPay", Googlepay: "Google Pay", Applepay: "Apple Pay" };
+// ページのボタンで受ける決済手段（body.pay の値 → fincode の決済種別）
+const WALLETS = { googlepay: "Googlepay", applepay: "Applepay" };
+// Apple Pay の店舗確認で問い合わせてよい相手（Apple の決済ゲートウェイだけ）
+const APPLE_GATEWAY = /^(cn-)?apple-pay-gateway(-[a-z0-9-]+)?\.apple\.com$/;
 // fincode の決済画面（リダイレクト型）で選べる決済手段
 const SESSION_TYPES = ["Card", "Amazonpay", "Paypay"];
 const sessionTypes = (types) => { const t = types.filter((x) => SESSION_TYPES.includes(x)); return t.length ? t : ["Card"]; };
@@ -172,6 +180,7 @@ function config(env) {
   const flag = (k) => env[k] === "1" || env[k] === "true";
   c.GOOGLE_PAY_MERCHANT_ID = String(env.GOOGLE_PAY_MERCHANT_ID || "").trim(); // Google の販売者ID（本番環境で必要）
   c.GOOGLE_PAY_LIVE = flag("GOOGLE_PAY_LIVE"); // Google の承認が下りたら 1 にする（本番環境で Google Pay を出す）
+  c.APPLE_PAY_MERCHANT_ID = String(env.APPLE_PAY_MERCHANT_ID || "").trim(); // Apple Developer のマーチャントID
   c.GOODS_OPEN = flag("GOODS_OPEN");
   c.DAYUSE_OPEN = flag("DAYUSE_OPEN");
   c.STAY_OPEN = flag("STAY_OPEN");
@@ -587,14 +596,7 @@ export class BookingStore extends DurableObject {
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/dayuse\/api/, "").replace(/\/$/, "") || "/";
     try {
-      // /.well-known/ への取得の記録（内部からだけ書ける）と、その確認用の表示
-      if (path === "/_probe" && request.method === "POST" && url.hostname === "internal") {
-        const log = JSON.parse(this.metaGet("probe_log") || "[]");
-        log.unshift(await request.json());
-        this.metaSet("probe_log", JSON.stringify(log.slice(0, 30)));
-        return json({ ok: true });
-      }
-      if (path === "/probe-log" && request.method === "GET") return json({ ok: true, now: Date.now(), log: JSON.parse(this.metaGet("probe_log") || "[]") });
+      if (path === "/applepay/validate" && request.method === "POST") return await this.handleApplePayValidate(request);
       if (path === "/availability" && request.method === "GET") return await this.handleAvailability(url);
       if (path === "/stay" && request.method === "GET") return await this.handleStay(url);
       if (path === "/book" && request.method === "POST") return await this.handleBook(request);
@@ -692,28 +694,81 @@ export class BookingStore extends DurableObject {
       networks: ["VISA", "MASTERCARD", "JCB", "AMEX", "DISCOVER"],
     };
   }
-  // いま実際に使える決済手段の表示名（Google Pay は、使える状態のときだけ）
-  payLabels(types) { return types.filter((t) => t !== "Googlepay" || this.googlePayConfig(types)).map((t) => PAY_LABELS[t]); }
+  // いま実際に使える決済手段の表示名（Google Pay・Apple Pay は、使える状態のときだけ）
+  payLabels(types) { return types.filter((t) => (t !== "Googlepay" || this.googlePayConfig(types)) && (t !== "Applepay" || this.applePayConfig(types))).map((t) => PAY_LABELS[t]); }
+  // ---- Apple Pay
+  // Apple との通信に使う fetch（Merchant Identity 証明書つき）。手元のテストでは APPLE_PAY_VALIDATE_URL に向ける
+  applePayFetch() {
+    if (this.env.APPLE_PAY_VALIDATE_URL) return (_url, init) => fetch(this.env.APPLE_PAY_VALIDATE_URL, init);
+    if (this.env.APPLE_PAY_CERT && typeof this.env.APPLE_PAY_CERT.fetch === "function") return (url, init) => this.env.APPLE_PAY_CERT.fetch(url, init);
+    return null;
+  }
+  // ページに渡す Apple Pay の設定。使えないときは null
+  applePayConfig(types) {
+    const c = this.cfg;
+    if (!types.includes("Applepay") || !c.APPLE_PAY_MERCHANT_ID || !this.applePayFetch()) return null;
+    return { merchantId: c.APPLE_PAY_MERCHANT_ID, merchantName: "KOMA HOUSE", networks: ["visa", "masterCard", "jcb", "amex"] };
+  }
+  applePayStatus() {
+    const c = this.cfg, on = [...c.PAY_TYPES, ...c.GOODS_PAY_TYPES].includes("Applepay");
+    return { on, merchantId: Boolean(c.APPLE_PAY_MERCHANT_ID), cert: Boolean(this.applePayFetch()), usable: Boolean(this.applePayConfig(on ? ["Applepay"] : [])), lastValidate: this.metaGet("applepay_validate") || "" };
+  }
+  // 店舗の確認（Safari が支払いシートを開くときに求める）。Apple のゲートウェイに問い合わせて、その応答をそのまま返す
+  async handleApplePayValidate(request) {
+    const c = this.cfg;
+    const send = this.applePayFetch();
+    if (!send || !c.APPLE_PAY_MERCHANT_ID || ![...c.PAY_TYPES, ...c.GOODS_PAY_TYPES].includes("Applepay")) return json({ ok: false, error: "applepay_unavailable" }, 503);
+    let body;
+    try { body = await request.json(); } catch (_) { return json({ ok: false, error: "bad_request" }, 400); }
+    let target;
+    try { target = new URL(String(body.validationURL || "")); } catch (_) { return json({ ok: false, error: "bad_request" }, 400); }
+    // Apple のゲートウェイ以外には問い合わせない（証明書つきの通信を別の相手に向けさせないため）
+    if (target.protocol !== "https:" || !APPLE_GATEWAY.test(target.hostname)) return json({ ok: false, error: "bad_request" }, 400);
+    const host = new URL(c.SITE_ORIGIN).hostname;
+    let res, data = null;
+    try {
+      res = await send(target.toString(), {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ merchantIdentifier: c.APPLE_PAY_MERCHANT_ID, displayName: "KOMA HOUSE", initiative: "web", initiativeContext: host }),
+      });
+      try { data = await res.json(); } catch (_) { /* 本文なし */ }
+    } catch (err) {
+      console.error("apple pay validate error", err);
+      this.metaSet("applepay_validate", `error ${String(err && err.message ? err.message : err).slice(0, 120)}`);
+      return json({ ok: false, error: "applepay_unavailable" }, 502);
+    }
+    // 原因が分かるよう、Apple の応答の状態だけ残す（店舗セッションの中身は残さない）
+    this.metaSet("applepay_validate", `${res.status}${res.ok ? "" : ` ${JSON.stringify(data || {}).slice(0, 160)}`}`);
+    if (!res.ok || !data || typeof data !== "object") {
+      console.error("apple pay validate failed", res.status, JSON.stringify(data));
+      return json({ ok: false, error: "applepay_unavailable" }, 502);
+    }
+    return json({ ok: true, session: data });
+  }
   googlePayStatus() {
     const c = this.cfg, live = c.FINCODE_ENV === "live";
     const on = [...c.PAY_TYPES, ...c.GOODS_PAY_TYPES].includes("Googlepay");
     return { on, diag: this.metaGet(`shop_id_${c.FINCODE_ENV}`) ? "" : this.metaGet("shop_id_diag") || "", shopId: Boolean(this.metaGet(`shop_id_${c.FINCODE_ENV}`)), merchantId: Boolean(c.GOOGLE_PAY_MERCHANT_ID), liveFlag: c.GOOGLE_PAY_LIVE, usable: Boolean(this.googlePayConfig(on ? ["Googlepay"] : [])), env: live ? "PRODUCTION" : "TEST" };
   }
-  // Google Pay のトークンで決済する。3Dセキュア認証が要るときは、移動先のURLを返す。
+  // Google Pay・Apple Pay のトークンで決済する。3Dセキュア認証が要るとき（Google Pay）は、移動先のURLを返す。
   // 戻り値: { ok: true, redirect } | { ok: false, message }
-  async payWithGoogle({ id, amount, gpToken, fields, returnUrl, failUrl }) {
+  async payWithGoogle({ payType = "Googlepay", id, amount, gpToken, fields, returnUrl, failUrl }) {
+    const apple = payType === "Applepay";
     const fail = (r, where) => {
-      console.error("google pay failed", where, r && r.status, r && JSON.stringify(r.data));
-      return { ok: false, message: "Google Pay でのお支払いを完了できませんでした。カードの状況をご確認いただくか、別のお支払い方法をお試しください。" };
+      console.error("wallet pay failed", payType, where, r && r.status, r && JSON.stringify(r.data));
+      return { ok: false, message: `${PAY_LABELS[payType]} でのお支払いを完了できませんでした。カードの状況をご確認いただくか、別のお支払い方法をお試しください。` };
     };
     let reg;
     try {
-      reg = await this.fincode("POST", "/v1/payments", { id, pay_type: "Googlepay", job_code: "CAPTURE", amount: String(amount), tds_type: "2", tds2_type: "2", td_tenant_name: "KOMA HOUSE", ...fields });
+      // Apple Pay は端末側で本人確認をするので、3Dセキュア認証の指定は付けない
+      reg = await this.fincode("POST", "/v1/payments", { id, pay_type: payType, job_code: "CAPTURE", amount: String(amount), ...(apple ? {} : { tds_type: "2", tds2_type: "2", td_tenant_name: "KOMA HOUSE" }), ...fields });
     } catch (err) { return fail({ status: 0, data: String(err) }, "regist"); }
     if (!reg.ok || !reg.data || !reg.data.access_id) return fail(reg, "regist");
     let ex;
     try {
-      ex = await this.fincode("PUT", `/v1/payments/${encodeURIComponent(id)}`, { pay_type: "Googlepay", access_id: reg.data.access_id, token: gpToken, method: "1", return_url: returnUrl, return_url_on_failure: failUrl });
+      ex = await this.fincode("PUT", `/v1/payments/${encodeURIComponent(id)}`, apple
+        ? { pay_type: payType, access_id: reg.data.access_id, token: gpToken }
+        : { pay_type: payType, access_id: reg.data.access_id, token: gpToken, method: "1", return_url: returnUrl, return_url_on_failure: failUrl });
     } catch (err) { return fail({ status: 0, data: String(err) }, "exec"); }
     if (!ex.ok || !ex.data) return fail(ex, "exec");
     if (ex.data.redirect_url) return { ok: true, redirect: ex.data.redirect_url };
@@ -725,7 +780,7 @@ export class BookingStore extends DurableObject {
   async paymentState(b, payTypes = this.cfg.PAY_TYPES) {
     let unknown = false, processing = false;
     // Google Pay で支払った予約は Google Pay の決済だけを見る。それ以外は、決済画面で選べる決済手段を順に見る
-    const types = b.pay_type === "Googlepay" ? ["Googlepay"] : sessionTypes(payTypes);
+    const types = b.pay_type === "Googlepay" || b.pay_type === "Applepay" ? [b.pay_type] : sessionTypes(payTypes);
     // 3Dセキュア認証や支払いの承認の途中でやめた決済は、仮押さえの期限から30分たったら未払いとして扱う（日付を空ける）
     const abandoned = Boolean(b.expires_at) && Date.now() > b.expires_at + 30 * 60000;
     for (const payType of types) {
@@ -1393,7 +1448,7 @@ export class BookingStore extends DurableObject {
       startHour: c.START_HOUR, endHour: c.END_HOUR, priceWeekday: c.PRICE_WEEKDAY, priceHoliday: c.PRICE_HOLIDAY,
       earlyPerHour: c.EARLY_PER_HOUR, earlyMaxHours: c.EARLY_MAX_HOURS, windowDays: c.WINDOW_DAYS,
       minLeadDays: c.MIN_LEAD_DAYS, refundDays: c.REFUND_DAYS, maxGuests: c.MAX_GUESTS, mode: c.FINCODE_ENV,
-      payLabels: this.payLabels(c.PAY_TYPES), googlePay: this.googlePayConfig(c.PAY_TYPES),
+      payLabels: this.payLabels(c.PAY_TYPES), googlePay: this.googlePayConfig(c.PAY_TYPES), applePay: this.applePayConfig(c.PAY_TYPES),
       // Google Pay を出せない理由の手がかり（fincode の応答の番号とエラーコードだけ。ショップIDが取れたら空になる）
       googlePayDiag: c.PAY_TYPES.includes("Googlepay") && !this.metaGet(`shop_id_${c.FINCODE_ENV}`) ? this.metaGet("shop_id_diag") || "" : undefined,
       petFee: c.PET_FEE, petFeeLarge: c.PET_FEE_LARGE, petMax: c.PET_MAX, petLargeMax: c.PET_LARGE_MAX,
@@ -1508,9 +1563,11 @@ export class BookingStore extends DurableObject {
     if (body.agree !== true) errors.agree = "利用規約・キャンセル規定への同意が必要です。";
     if (Object.keys(errors).length) return json({ ok: false, error: "validation", errors, message: "入力内容を確認してください。" }, 400);
     // Google Pay で支払う場合（ページの Google Pay ボタンから。トークンと、画面に出ていた金額が届く）
-    const gpay = body.pay === "googlepay";
-    if (gpay && (!this.googlePayConfig(c.PAY_TYPES) || typeof body.gpToken !== "string" || body.gpToken.length < 10 || body.gpToken.length > 20000 || !Number.isInteger(Number(body.amount)))) {
-      return json({ ok: false, error: "gpay_unavailable", message: "Google Pay でのお支払いを開始できませんでした。「お支払いへ進む」からお手続きください。" }, 400);
+    // Google Pay・Apple Pay で支払う場合（ページのボタンから。トークンと、画面に出ていた金額が届く）
+    const wallet = WALLETS[body.pay] || null;
+    const gpay = Boolean(wallet);
+    if (gpay && (!(wallet === "Applepay" ? this.applePayConfig(c.PAY_TYPES) : this.googlePayConfig(c.PAY_TYPES)) || typeof body.gpToken !== "string" || body.gpToken.length < 10 || body.gpToken.length > 20000 || !Number.isInteger(Number(body.amount)))) {
+      return json({ ok: false, error: "gpay_unavailable", message: `${PAY_LABELS[wallet]} でのお支払いを開始できませんでした。「お支払いへ進む」からお手続きください。` }, 400);
     }
 
     await this.sweep(true);
@@ -1581,9 +1638,9 @@ export class BookingStore extends DurableObject {
     const field1 = stay ? `宿泊 ${date} から${nights}泊${early ? ` IN ${c.STAY_CHECKIN_HOUR - early}:00` : ""}` : `日帰り ${date} ${startHour}:00-${c.END_HOUR}:00`;
     const field2 = `${name} / ${guests}名${petsSmall + petsLarge ? ` / 犬${petsSmall + petsLarge}頭` : ""}`.slice(0, 100);
     if (gpay) {
-      this.sql.exec("UPDATE bookings SET pay_type='Googlepay' WHERE id=?", id);
+      this.sql.exec("UPDATE bookings SET pay_type=? WHERE id=?", wallet, id);
       const r = await this.payWithGoogle({
-        id, amount, gpToken: body.gpToken, fields: { client_field_1: field1, client_field_2: field2, client_field_3: phone },
+        payType: wallet, id, amount, gpToken: body.gpToken, fields: { client_field_1: field1, client_field_2: field2, client_field_3: phone },
         returnUrl: `${c.SITE_ORIGIN}/dayuse/api/return?${q}`, failUrl: `${c.SITE_ORIGIN}/dayuse/api/cancel?${q}&f=1`,
       });
       if (!r.ok) {
@@ -1948,7 +2005,7 @@ export class BookingStore extends DurableObject {
     await this.ensureShopId();
     return json({
       ok: true, ready: this.goodsReady(), mode: c.FINCODE_ENV, open: this.isOpen("goods"), access: this.access("goods", url.searchParams.get("preview")),
-      payLabels: this.payLabels(c.GOODS_PAY_TYPES), googlePay: this.googlePayConfig(c.GOODS_PAY_TYPES),
+      payLabels: this.payLabels(c.GOODS_PAY_TYPES), googlePay: this.googlePayConfig(c.GOODS_PAY_TYPES), applePay: this.applePayConfig(c.GOODS_PAY_TYPES),
       item: { ...GOODS_ITEM, price: c.GOODS_PRICE, shipping: c.GOODS_SHIPPING, freeShippingQty: c.GOODS_FREE_SHIPPING_QTY, maxQty: c.GOODS_MAX_QTY },
     });
   }
@@ -1997,9 +2054,10 @@ export class BookingStore extends DurableObject {
     if (address.length < 5 || address.length > 200) errors.address = "ご住所を入力してください。";
     if (body.agree !== true) errors.agree = "特定商取引法に基づく表記・プライバシーポリシーへの同意が必要です。";
     if (Object.keys(errors).length) return json({ ok: false, error: "validation", errors, message: "入力内容を確認してください。" }, 400);
-    const gpay = body.pay === "googlepay";
-    if (gpay && (!this.googlePayConfig(c.GOODS_PAY_TYPES) || typeof body.gpToken !== "string" || body.gpToken.length < 10 || body.gpToken.length > 20000 || !Number.isInteger(Number(body.amount)))) {
-      return json({ ok: false, error: "gpay_unavailable", message: "Google Pay でのお支払いを開始できませんでした。「お支払いへ進む」からお手続きください。" }, 400);
+    const wallet = WALLETS[body.pay] || null;
+    const gpay = Boolean(wallet);
+    if (gpay && (!(wallet === "Applepay" ? this.applePayConfig(c.GOODS_PAY_TYPES) : this.googlePayConfig(c.GOODS_PAY_TYPES)) || typeof body.gpToken !== "string" || body.gpToken.length < 10 || body.gpToken.length > 20000 || !Number.isInteger(Number(body.amount)))) {
+      return json({ ok: false, error: "gpay_unavailable", message: `${PAY_LABELS[wallet]} でのお支払いを開始できませんでした。「お支払いへ進む」からお手続きください。` }, 400);
     }
 
     const quote = this.goodsQuote(qty);
@@ -2031,9 +2089,9 @@ export class BookingStore extends DurableObject {
 
     const q = `b=${id}&k=${token}`;
     if (gpay) {
-      this.sql.exec("UPDATE orders SET pay_type='Googlepay' WHERE id=?", id);
+      this.sql.exec("UPDATE orders SET pay_type=? WHERE id=?", wallet, id);
       const r = await this.payWithGoogle({
-        id, amount: quote.total, gpToken: body.gpToken, fields: { client_field_1: `グッズ サウナポンチョ ×${qty}`, client_field_2: name.slice(0, 100), client_field_3: phone },
+        payType: wallet, id, amount: quote.total, gpToken: body.gpToken, fields: { client_field_1: `グッズ サウナポンチョ ×${qty}`, client_field_2: name.slice(0, 100), client_field_3: phone },
         returnUrl: `${c.SITE_ORIGIN}/dayuse/api/goods/return?${q}`, failUrl: `${c.SITE_ORIGIN}/dayuse/api/goods/cancel?${q}&f=1`,
       });
       if (!r.ok) {
@@ -2225,7 +2283,7 @@ export class BookingStore extends DurableObject {
           airhost = events.filter((e) => e.end >= todayJst()).length;
         }
       } catch (_) { airhost = "error"; }
-      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, keyEnv: this.cfg.KEY_ENV, payTypes: this.payLabels(this.cfg.PAY_TYPES), publish: this.publishStatus(), googlePay: this.googlePayStatus(), airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
+      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, keyEnv: this.cfg.KEY_ENV, payTypes: this.payLabels(this.cfg.PAY_TYPES), publish: this.publishStatus(), googlePay: this.googlePayStatus(), applePay: this.applePayStatus(), airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
     }
     if (path === "/admin/roster" && request.method === "GET") {
       const b = this.get(new URL(request.url).searchParams.get("id") || "");
@@ -2316,17 +2374,9 @@ export default {
       return stub().fetch(request);
     }
     if (url.pathname.startsWith("/.well-known/")) {
-      // 拡張子なしで取りに来た場合も同じファイルを返す。認証がうまくいかないときに確かめられるよう、どう取りに来たかを記録する（IPアドレスは残さない）
+      // Apple の認証ファイルは、拡張子なしで取りに来た場合も同じファイルを返す
       const isAssoc = url.pathname === APPLE_ASSOCIATION || url.pathname === APPLE_ASSOCIATION.replace(/\.txt$/, "");
-      const res = await env.ASSETS.fetch(isAssoc ? new Request(new URL(APPLE_ASSOCIATION, url), { method: request.method === "HEAD" ? "HEAD" : "GET" }) : request);
-      try {
-        const cf = request.cf || {};
-        await stub().fetch(new Request("https://internal/dayuse/api/_probe", {
-          method: "POST",
-          body: JSON.stringify({ t: Date.now(), method: request.method, path: url.pathname.slice(0, 120), status: res.status, ua: (request.headers.get("user-agent") || "").slice(0, 120), org: String(cf.asOrganization || "").slice(0, 60), asn: cf.asn || null, country: cf.country || "", tls: cf.tlsVersion || "", http: cf.httpProtocol || "" }),
-        }));
-      } catch (err) { console.error("probe log failed", err); }
-      return res;
+      return env.ASSETS.fetch(isAssoc ? new Request(new URL(APPLE_ASSOCIATION, url), { method: request.method === "HEAD" ? "HEAD" : "GET" }) : request);
     }
     return env.ASSETS.fetch(request);
   },
