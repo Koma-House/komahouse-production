@@ -306,6 +306,23 @@
             button
                 width: 100%
                 height: 100%
+            &:empty
+                display: none
+        .duForm_apay
+            &:empty
+                display: none
+            & + .duForm_gpay:not(:empty)
+                margin-top: 10px
+        // Apple Pay ボタン（Safari が用意している見た目を使う）
+        .duForm_apayButton
+            display: block
+            width: 100%
+            height: 48px
+            border-radius: 4px
+            cursor: pointer
+            -webkit-appearance: -apple-pay-button
+            -apple-pay-button-type: pay
+            -apple-pay-button-style: black
         .duForm_note
             margin-top: 1.2em
             font-size: 0.85em
