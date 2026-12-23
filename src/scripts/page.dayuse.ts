@@ -46,27 +46,66 @@ export async function dayuse_init() {
     showMessage("お支払いを中止しました。ご予約は確定していません。もう一度お手続きいただく場合は、下のカレンダーから日付をお選びください。");
   } else if (pay === "conflict") {
     showMessage(`お支払いは完了しましたが、ご予約の確定ができませんでした。担当者よりご連絡いたします。お急ぎの場合は <a href="mailto:info@koma-house.com">info@koma-house.com</a> または<a href="https://lin.ee/tYnh42z" target="_blank" rel="noopener noreferrer">公式LINE</a>までご連絡ください。`);
-  } else if (pay === "pending" && params.get("b") && params.get("k")) {
+  } else if ((pay === "pending" || pay === "processing") && params.get("b") && params.get("k")) {
+    const statusUrl = `${API}/booking?b=${encodeURIComponent(params.get("b")!)}&k=${encodeURIComponent(params.get("k")!)}`;
+    const toThanks = (id: string) => location.replace(`/dayuse/thanks/?b=${id}&k=${params.get("k")}`);
+    // お支払いは済んでいて、確定の反映を待っているとき（Amazon Pay など）。確認できたら完了ページへ進む
+    const waitForPayment = () => {
+      showMessage("お支払いの確認中です。確認でき次第、ご予約の完了ページへ進みます。このページを閉じても、確定しましたら予約完了メールをお送りします。");
+      let tries = 0;
+      const timer = window.setInterval(async () => {
+        tries += 1;
+        try {
+          const d = await (await fetch(statusUrl)).json();
+          if (d.ok && d.booking.status === "confirmed") {
+            window.clearInterval(timer);
+            toThanks(d.booking.id);
+            return;
+          }
+          if (d.ok && d.booking.status !== "pending") {
+            window.clearInterval(timer);
+            showMessage(`お支払いの完了を確認できませんでした。ご予約は確定していません。${contact}`);
+            return;
+          }
+        } catch {
+          /* 次の回で確かめ直す */
+        }
+        if (tries >= 36) {
+          window.clearInterval(timer);
+          showMessage(`お支払いの確認に時間がかかっています。確定しましたら予約完了メールをお送りします。しばらくたっても届かない場合はお問い合わせください。${contact}`);
+        }
+      }, 5000);
+    };
     try {
-      const r = await fetch(`${API}/booking?b=${encodeURIComponent(params.get("b")!)}&k=${encodeURIComponent(params.get("k")!)}`);
+      const r = await fetch(statusUrl);
       const data = await r.json();
       if (data.ok && data.booking.status === "confirmed") {
-        location.replace(`/dayuse/thanks/?b=${data.booking.id}&k=${params.get("k")}`);
+        toThanks(data.booking.id);
         return;
       }
-      const resume = data.ok && data.booking.resumeUrl ? `<br /><a href="${data.booking.resumeUrl}">お支払いを続ける</a>` : "";
-      showMessage(`お支払いの完了を確認できませんでした。ご予約はまだ確定していません。${resume}`);
+      if (data.ok && data.booking.processing) {
+        waitForPayment();
+      } else {
+        const resume = data.ok && data.booking.resumeUrl ? `<br /><a href="${data.booking.resumeUrl}">お支払いを続ける</a>` : "";
+        showMessage(`お支払いの完了を確認できませんでした。ご予約はまだ確定していません。${resume}`);
+      }
     } catch {
       showMessage("お支払いの完了を確認できませんでした。ご予約はまだ確定していません。");
     }
   }
+  // 決済画面から戻ったときは、案内が見える位置まで移動する
+  if (pay) window.setTimeout(() => document.getElementById("du-message")?.scrollIntoView({ block: "center" }), 300);
 
   let days: Day[] = [];
   let config: Config | null = null;
+  // 一般公開の前は、確認用のURL（?preview）でだけ予約画面を出す。本番環境では合言葉つきのURLが必要（サーバー側で確かめる）
+  const preview = params.get("preview");
+  let access: "open" | "preview" | "closed" = "closed";
   try {
-    const res = await fetch(`${API}/availability`, { headers: { accept: "application/json" } });
+    const res = await fetch(`${API}/availability${preview === null ? "" : `?preview=${encodeURIComponent(preview)}`}`, { headers: { accept: "application/json" } });
     const data = await res.json();
     config = data.config ?? null;
+    access = data.access ?? "closed";
     if (!data.ok || !data.ready) throw new Error("not ready");
     days = data.days;
   } catch {
@@ -76,13 +115,12 @@ export async function dayuse_init() {
   }
   loading.classList.add("js--none");
 
-  // テスト環境で動いている間は、確認用のURL（?preview）でだけ予約画面を出す
-  if (config && config.mode === "test") {
-    if (!params.has("preview")) {
-      showMessage(`オンラインでのご予約は、ただいま準備中です。${contact}`);
-      return;
-    }
-    showMessage("【確認用】テスト環境で表示しています。実際の決済は行われません。");
+  if (access === "closed") {
+    if (!pay) showMessage(`オンラインでのご予約は、ただいま準備中です。${contact}`);
+    return;
+  }
+  if (access === "preview" && !pay) {
+    showMessage(config && config.mode === "live" ? "【確認用】一般公開前の確認用ページです。<strong>実際に決済されます。</strong>" : "【確認用】テスト環境で表示しています。実際の決済は行われません。");
   }
   booking.classList.remove("js--none");
 
@@ -211,6 +249,7 @@ export async function dayuse_init() {
       agreePet: petAgree.checked,
       note: String(fd.get("note") ?? "").trim(),
       agree: $<HTMLInputElement>("du-agree")!.checked,
+      preview: preview ?? undefined,
     };
     submit.disabled = true;
     const label = submit.textContent;
