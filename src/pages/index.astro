@@ -7,6 +7,7 @@ import Image from 'astro/components/Image.astro';
 import src_fv from "../assets/top/fv.jpg"
 import SlTexts from '../components/SlTexts.astro';
 import ShowImg from '../components/ShowImg.astro';
+import LogoWord from '../components/LogoWord.astro';
 import src_concept from "../assets/top/concept.jpg"
 import Facility from '../components/Facility.astro';
 import Others from '../components/Others.astro';
@@ -41,6 +42,8 @@ const info = await microcms.getObject<InformationType>({
 			<div class="fv_bg">
 				<Image src={src_fv} alt={""} class:list={"fv_bg_img"} loading={"eager"} fetchpriority={"high"}/>
 			</div>
+			<!-- ヘッダーのシンボルマークの下に屋号を置き、TOPページでロゴ（KOMA HOUSE）として読めるようにする -->
+			<p class="fv_logo"><LogoWord /></p>
 			<div class="fv_texts">
 				<p class='fv_texts_main'>
 					<SlTexts className='--01' tag='span' texts={["GROWING"]} noSplit noInview noClip /><span class="--space">&nbsp;</span>
