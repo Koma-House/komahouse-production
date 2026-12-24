@@ -1,5 +1,6 @@
 // 日帰り予約ページ（/dayuse/）の空き状況カレンダーと予約フォーム
 import { mountApplePay, type ApplePayConfig } from "./applepay";
+import { transferHtml, fillTransferNotes, type TransferConfig } from "./transfer";
 import { mountGooglePay, type GooglePayConfig } from "./googlepay";
 type Day = { date: string; dow: number; holidayRate: boolean; price: number; status: "open" | "full" | "closed" | "upcoming"; opensOn?: string };
 type Config = {
@@ -52,6 +53,21 @@ export async function dayuse_init() {
     showMessage("お支払いを完了できませんでした。ご予約は確定していません。カードの状況をご確認いただくか、別のお支払い方法でもう一度お試しください。");
   } else if (pay === "conflict") {
     showMessage(`お支払いは完了しましたが、ご予約の確定ができませんでした。担当者よりご連絡いたします。お急ぎの場合は <a href="mailto:info@koma-house.com">info@koma-house.com</a> または<a href="https://lin.ee/tYnh42z" target="_blank" rel="noopener noreferrer">公式LINE</a>までご連絡ください。`);
+  } else if (pay === "transfer" && params.get("b") && params.get("k")) {
+    // 決済画面で銀行振込を選んで戻ってきたとき: 振込先を案内する（入金を確認するまで、予約は確定しない）
+    const lost = `お申込みの状況を確認できませんでした。お振込みのご案内メールをご確認ください。${contact}`;
+    try {
+      const d = await (await fetch(`${API}/booking?b=${encodeURIComponent(params.get("b")!)}&k=${encodeURIComponent(params.get("k")!)}`)).json();
+      if (d.ok && d.booking.status === "confirmed") {
+        location.replace(`/dayuse/thanks/?b=${d.booking.id}&k=${params.get("k")}`);
+        return;
+      }
+      if (d.ok && d.booking.transfer) showMessage(transferHtml(d.booking.transfer));
+      else if (d.ok && d.booking.status === "expired") showMessage("お振込期限までにご入金を確認できなかったため、このお申込みはキャンセルとなりました。あらためてご利用をご希望の場合は、下のカレンダーから日付をお選びください。");
+      else showMessage(lost);
+    } catch {
+      showMessage(lost);
+    }
   } else if ((pay === "pending" || pay === "processing") && params.get("b") && params.get("k")) {
     const statusUrl = `${API}/booking?b=${encodeURIComponent(params.get("b")!)}&k=${encodeURIComponent(params.get("k")!)}`;
     const toThanks = (id: string) => location.replace(`/dayuse/thanks/?b=${id}&k=${params.get("k")}`);
@@ -296,6 +312,7 @@ export async function dayuse_init() {
   });
 
   // 支払い方法の案内に、このページで使えるボタン決済の名前を出す
+  fillTransferNotes(config ? (config as { transfer?: TransferConfig }).transfer : null);
   const wallets = [config && config.applePay ? "Apple Pay" : "", config && config.googlePay ? "Google Pay" : ""].filter(Boolean).join("・");
   if (wallets) {
     document.querySelectorAll<HTMLElement>("[data-wallet-note]").forEach((el) => {

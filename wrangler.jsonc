@@ -20,9 +20,11 @@
     // fincode の接続先は、Cloudflare に入れたシークレットキーの種類（テスト用は m_test_ で始まる。それ以外は本番用）で自動的に決まる。
     // FINCODE_ENV は、キーの種類を判別できないときにだけ使う予備の指定
     "FINCODE_ENV": "test",
-    // 決済手段（予約／グッズ）: Card（クレジットカード）, Amazonpay（Amazon Pay）, Googlepay（Google Pay）, Applepay（Apple Pay）
-    "PAY_TYPES": "Card,Amazonpay,Googlepay,Applepay",
-    "GOODS_PAY_TYPES": "Card,Amazonpay,Googlepay,Applepay",
+    // 決済手段（予約／グッズ）: Card（クレジットカード）, Amazonpay（Amazon Pay）, Googlepay（Google Pay）, Applepay（Apple Pay）, Virtualaccount（銀行振込）
+    "PAY_TYPES": "Card,Amazonpay,Googlepay,Applepay,Virtualaccount",
+    "GOODS_PAY_TYPES": "Card,Amazonpay,Googlepay,Applepay,Virtualaccount",
+    // 銀行振込: 振込期限は申込みの3日後まで（VA_TERM_DAYS）。予約で選べるのは利用日の7日前までの申込み（VA_CUTOFF_DAYS）。変えるときはここに数値で書く
+    // 振込先の銀行名が分かったら VA_BANK_NAME に書くと、案内（画面・メール）に銀行名が出る
     // Apple Pay: Apple Developer のマーチャントID（店舗の確認に使う証明書は、上の mtls_certificates で結び付けている）
     "APPLE_PAY_MERCHANT_ID": "merchant.com.koma-house",
     // Google Pay: Google Pay & Wallet Console の販売者ID。本番環境では、Google に koma-house.com の承認を受けてから GOOGLE_PAY_LIVE を "1" にする
