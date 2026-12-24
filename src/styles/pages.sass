@@ -154,6 +154,24 @@
             +f.sp
                 height: 241rem
                 opacity: 0.6
+        // ヘッダーのシンボルマーク（幅82rem・上26rem）の真下に置く屋号のロゴ
+        .fv_logo
+            position: absolute
+            top: 108rem
+            left: 50%
+            width: 172rem
+            transform: translateX(-50%)
+            line-height: 0
+            +f.tra(opacity, 1.6s, 1.0s, linear)
+            opacity: 0
+            +f.sp
+                top: 88rem
+                width: 132rem
+            .logoWord
+                fill: currentColor
+                width: 100%
+                height: auto
+                aspect-ratio: 405.3 / 49.4
         .fv_texts
             @include f.sectionW
             position: absolute
@@ -211,7 +229,8 @@
             opacity: 1
             .fv_bg_img
                 scale: 1
-        .fv_texts_sub
+        .fv_texts_sub,
+        .fv_logo
             opacity: 1
     .concept
         width: 966rem
