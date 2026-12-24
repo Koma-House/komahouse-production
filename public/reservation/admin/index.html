@@ -27,7 +27,7 @@
   .st-confirmed { color: #1d6b3a; font-weight: 600; }
   .st-pending { color: #8a6500; }
   .st-canceled { color: #999; }
-  .st-paid_conflict { color: #a3341f; font-weight: 600; }
+  .st-paid_conflict, .st-paid_late { color: #a3341f; font-weight: 600; }
   #msg { color: #a3341f; }
   .hide { display: none; }
   .ok { color: #1d6b3a; }
@@ -127,7 +127,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var token = "";
   try { token = sessionStorage.getItem("du-admin") || ""; } catch (e) {}
-  var LABEL = { confirmed: "確定", pending: "決済待ち", canceled: "キャンセル", paid_conflict: "要対応（決済済・日付重複）" };
+  var LABEL = { confirmed: "確定", pending: "決済待ち", canceled: "キャンセル", paid_conflict: "要対応（決済済・日付重複）", paid_late: "要対応（振込期限後に入金）" };
   var esc = function (s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); };
 
   function call(path, opt) {
@@ -203,7 +203,7 @@
           "<div class='small'>前日案内: " + (b.remind_mail_at ? "<span class='ok'>送信済み</span> " + when(b.remind_mail_at) : "未送信") + "</div>" +
           (b.mail_error ? "<div class='small ng'>送信エラー（" + (b.mail_attempts || 0) + "回）: " + esc(b.mail_error) + "</div>" : "") +
           (confirmed ? "<div><button class='sub' data-resend='confirm' data-id='" + esc(b.id) + "'>予約完了を再送</button><button class='sub' data-resend='remind' data-id='" + esc(b.id) + "'>前日案内を送る</button>" + (b.roster_done_at ? "<button class='sub' data-resend='checkin' data-id='" + esc(b.id) + "'>完了メールを再送</button>" : "") + "</div>" : "");
-        return "<tr><td class='num'>" + esc(b.date) + (stay ? "<div class='small muted'>〜" + esc(outDate) + "</div>" : "") + "</td><td class='num'>" + (stay ? "宿泊<div class='small muted'>" + b.nights + "泊</div>" : isBooking ? "日帰り" : "ブロック") + "</td><td class='st-" + esc(b.status) + "'>" + (LABEL[b.status] || esc(b.status)) + "</td><td class='num'>" + (stay ? "IN " + (sc.checkinHour - (b.early_hours || 0)) + ":00" + (b.early_hours ? "（早）" : "") + "<div class='small muted'>OUT " + sc.checkoutHour + ":00</div>" : start + ":00〜22:00") + "</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td>" + petText + petDocs + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone || "") + "<br>" + esc(b.email || "") + (b.address ? "<div class='small'>" + esc(b.address) + "</div>" : "") + "</td><td>" + roster + "</td><td>" + mail + "</td><td>" + esc(b.note || "") + "</td><td class='num small'>" + esc(b.id) + "</td><td>" +
+        return "<tr><td class='num'>" + esc(b.date) + (stay ? "<div class='small muted'>〜" + esc(outDate) + "</div>" : "") + "</td><td class='num'>" + (stay ? "宿泊<div class='small muted'>" + b.nights + "泊</div>" : isBooking ? "日帰り" : "ブロック") + "</td><td class='st-" + esc(b.status) + "'>" + (b.status === "pending" && b.transfer ? "振込待ち<div class='small muted'>期限 " + when(b.expires_at) + "</div>" : (LABEL[b.status] || esc(b.status))) + "</td><td class='num'>" + (stay ? "IN " + (sc.checkinHour - (b.early_hours || 0)) + ":00" + (b.early_hours ? "（早）" : "") + "<div class='small muted'>OUT " + sc.checkoutHour + ":00</div>" : start + ":00〜22:00") + "</td><td>" + esc(b.name) + "</td><td class='num'>" + (b.guests || "") + "</td><td>" + petText + petDocs + "</td><td class='num'>" + (b.amount ? b.amount.toLocaleString("ja-JP") + "円" : "") + "</td><td>" + esc(b.phone || "") + "<br>" + esc(b.email || "") + (b.address ? "<div class='small'>" + esc(b.address) + "</div>" : "") + "</td><td>" + roster + "</td><td>" + mail + "</td><td>" + esc(b.note || "") + "</td><td class='num small'>" + esc(b.id) + "</td><td>" +
           (b.status === "confirmed" ? "<button class='sub' data-cancel='" + esc(b.id) + "' data-label='" + esc(b.date + " " + (b.name || "")) + "'>キャンセル</button>" : "") +
           (b.status === "canceled" ? "<button class='sub' data-delete='" + esc(b.id) + "'>削除</button>" : "") + "</td></tr>";
       }).join("") || "<tr><td colspan='14' class='muted'>予約はまだありません。</td></tr>";
@@ -218,12 +218,12 @@
       $("goods-status").innerHTML = "販売: <b>" + (st.open ? "一般に販売中" : "準備中（上の確認用URLからだけ注文できます）") + "</b>　決済: <b>" + (st.mode === "live" ? "本番" : "テスト環境") + "</b>　決済手段: <b>" + esc((st.payTypes || []).join("・")) + "</b>";
       var when = function (ms) { if (!ms) return ""; var t = new Date(ms + 9 * 3600000); return (t.getUTCMonth() + 1) + "/" + t.getUTCDate() + " " + t.getUTCHours() + ":" + ("0" + t.getUTCMinutes()).slice(-2); };
       var yen = function (n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "円"; };
-      var LB = { confirmed: "決済済み", pending: "決済待ち", canceled: "取り消し" };
+      var LB = { confirmed: "決済済み", pending: "決済待ち", canceled: "取り消し", paid_late: "要対応（振込期限後に入金）" };
       $("orders").innerHTML = d.orders.map(function (o) {
         var paid = o.status === "confirmed";
         var zip = /^\d{7}$/.test(o.zip || "") ? o.zip.slice(0, 3) + "-" + o.zip.slice(3) : (o.zip || "");
         var mail = !paid ? "" : o.mail_at ? "送信済み<div class='small muted'>" + when(o.mail_at) + "</div>" : (o.mail_error ? "<span class='st-paid_conflict'>未送信</span><div class='small muted'>" + esc(o.mail_error).slice(0, 80) + "</div>" : "送信待ち");
-        return "<tr><td class='num'>" + when(o.created_at) + "</td><td class='st-" + esc(o.status) + "'>" + (LB[o.status] || esc(o.status)) + "</td><td>" + esc((d.item && d.item.name) || o.item) + "<div class='small muted'>" + o.qty + "着</div></td><td class='num'>" + yen(o.amount) + "<div class='small muted'>うち送料 " + yen(o.shipping) + "</div></td><td>" + esc(o.name) + "</td><td>〒" + esc(zip) + " " + esc(o.address) + "<div class='small muted'>" + esc(o.phone) + "　" + esc(o.email) + "</div></td><td>" +
+        return "<tr><td class='num'>" + when(o.created_at) + "</td><td class='st-" + esc(o.status) + "'>" + (o.status === "pending" && o.transfer ? "振込待ち<div class='small muted'>期限 " + when(o.expires_at) + "</div>" : (LB[o.status] || esc(o.status))) + "</td><td>" + esc((d.item && d.item.name) || o.item) + "<div class='small muted'>" + o.qty + "着</div></td><td class='num'>" + yen(o.amount) + "<div class='small muted'>うち送料 " + yen(o.shipping) + "</div></td><td>" + esc(o.name) + "</td><td>〒" + esc(zip) + " " + esc(o.address) + "<div class='small muted'>" + esc(o.phone) + "　" + esc(o.email) + "</div></td><td>" +
           (!paid ? "" : o.shipped_at ? "発送済み<div class='small muted'>" + when(o.shipped_at) + "</div><button class='sub' data-order='ship' data-shipped='0' data-id='" + esc(o.id) + "'>未発送に戻す</button>" : "<button class='sub' data-order='ship' data-shipped='1' data-id='" + esc(o.id) + "'>発送済みにする</button>") + "</td><td>" + mail +
           (paid ? "<div><button class='sub' data-order='resend' data-id='" + esc(o.id) + "'>再送</button></div>" : "") + "</td><td>" + esc(o.note || "") + "</td><td class='num small'>" + esc(o.id) + "</td><td>" +
           (o.status !== "canceled" ? "<button class='sub' data-order='cancel' data-id='" + esc(o.id) + "'>取り消し</button>" : "") + "</td></tr>";
