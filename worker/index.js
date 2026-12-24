@@ -66,6 +66,11 @@ const DEFAULTS = {
   WINDOW_DAYS: 14, // 利用日の14日前から受付
   MIN_LEAD_DAYS: 3, // 利用日の3日前まで受付
   HOLD_MINUTES: 30, // 決済画面の有効時間（この間は日付を仮押さえ）
+  VA_TERM_DAYS: 3, // 銀行振込の振込期限（申込みの何日後まで。その日の終わりまで振り込める）
+  VA_CUTOFF_DAYS: 7, // 予約で銀行振込を選べるのは、利用日の何日前までの申込みか
+  VA_GRACE_HOURS: 12, // 振込期限のあと、入金の反映を待つ時間（この間は日付を空けない）
+  VA_WATCH_MIN: 10, // 入金待ちの予約・注文を確かめ直す間隔（分）
+  VA_LATE_DAYS: 14, // 期限切れのあと、遅れて届いた入金がないかを見る日数
   REFUND_DAYS: 7,
   MAX_GUESTS: 30,
   PET_FEE: 2000, // ペット（犬）1頭あたり
@@ -124,13 +129,15 @@ const HOLIDAYS = new Set([
   "2028-09-22", "2028-10-09", "2028-11-03", "2028-11-23",
 ]);
 
-const PAY_LABELS = { Card: "クレジットカード", Amazonpay: "Amazon Pay", Paypay: "PayPay", Googlepay: "Google Pay", Applepay: "Apple Pay" };
+const PAY_LABELS = { Card: "クレジットカード", Amazonpay: "Amazon Pay", Paypay: "PayPay", Googlepay: "Google Pay", Applepay: "Apple Pay", Virtualaccount: "銀行振込" };
 // ページのボタンで受ける決済手段（body.pay の値 → fincode の決済種別）
 const WALLETS = { googlepay: "Googlepay", applepay: "Applepay" };
 // Apple Pay の店舗確認で問い合わせてよい相手（Apple の決済ゲートウェイだけ）
 const APPLE_GATEWAY = /^(cn-)?apple-pay-gateway(-[a-z0-9-]+)?\.apple\.com$/;
 // fincode の決済画面（リダイレクト型）で選べる決済手段
-const SESSION_TYPES = ["Card", "Amazonpay", "Paypay"];
+const SESSION_TYPES = ["Card", "Amazonpay", "Paypay", "Virtualaccount"];
+// 決済種別がひとつに決まっている予約・注文（その決済だけを問い合わせる）
+const SINGLE_TYPES = ["Googlepay", "Applepay", "Virtualaccount"];
 const sessionTypes = (types) => { const t = types.filter((x) => SESSION_TYPES.includes(x)); return t.length ? t : ["Card"]; };
 
 // Amazon Pay に渡す配送先（グッズ）。都道府県と、それ以降を1行60バイトまでの最大3行に分ける。分けられないときは null（配送先を渡さずに決済する）
@@ -181,6 +188,7 @@ function config(env) {
   c.GOOGLE_PAY_MERCHANT_ID = String(env.GOOGLE_PAY_MERCHANT_ID || "").trim(); // Google の販売者ID（本番環境で必要）
   c.GOOGLE_PAY_LIVE = flag("GOOGLE_PAY_LIVE"); // Google の承認が下りたら 1 にする（本番環境で Google Pay を出す）
   c.APPLE_PAY_MERCHANT_ID = String(env.APPLE_PAY_MERCHANT_ID || "").trim(); // Apple Developer のマーチャントID
+  c.VA_BANK_NAME = String(env.VA_BANK_NAME || "").trim(); // 銀行振込の振込先の銀行名（fincode の応答に含まれないため、分かっている場合だけ案内に出す）
   c.GOODS_OPEN = flag("GOODS_OPEN");
   c.DAYUSE_OPEN = flag("DAYUSE_OPEN");
   c.STAY_OPEN = flag("STAY_OPEN");
@@ -209,6 +217,11 @@ const addDays = (ymd, n) => {
 const dowOf = (ymd) => new Date(toUtcMs(ymd)).getUTCDay(); // 0=日
 const isYmd = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && addDays(s, 0) === s;
 const isHolidayRate = (ymd) => dowOf(ymd) === 0 || dowOf(ymd) === 6 || HOLIDAYS.has(ymd);
+// fincode の日時（日本時間の "yyyy/MM/dd HH:mm:ss.SSS"）をミリ秒にする。読めないときは 0
+const fromFincodeDateTime = (v) => {
+  const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(String(v || ""));
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) - JST : 0;
+};
 const fincodeDateTime = (ms) => {
   const d = jstParts(ms);
   return `${d.getUTCFullYear()}/${pad(d.getUTCMonth() + 1)}/${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
@@ -454,6 +467,9 @@ export class BookingStore extends DurableObject {
       ["precheck_r2_at", "INTEGER"], // 同2回目（2日前）
       ["precheck_alert_at", "INTEGER"], // 前日になっても済んでいないことを事務に知らせた日時
       ["checkin_mail_at", "INTEGER"], // 事前チェックイン完了メールを送った日時
+      ["pay_info", "TEXT"], // 銀行振込の振込先（支店・口座番号・名義・期限）。入金待ちになったときに入る
+      ["transfer_mail_at", "INTEGER"], // 振込先の案内メールを送った日時
+      ["expired_mail_at", "INTEGER"], // 振込期限切れのお知らせメールを送った日時
     ]) {
       if (have && have.has(name)) continue;
       try { this.sql.exec(`ALTER TABLE bookings ADD COLUMN ${name} ${def}`); } catch (_) { /* すでにある */ }
@@ -470,6 +486,12 @@ export class BookingStore extends DurableObject {
       created_at INTEGER NOT NULL, expires_at INTEGER, confirmed_at INTEGER, canceled_at INTEGER, shipped_at INTEGER,
       mail_at INTEGER, mail_attempts INTEGER NOT NULL DEFAULT 0, mail_error TEXT
     )`);
+    let haveO = null;
+    try { haveO = new Set(this.sql.exec("PRAGMA table_info(orders)").toArray().map((r) => r.name)); } catch (_) { /* 下の ALTER に任せる */ }
+    for (const [name, def] of [["pay_info", "TEXT"], ["transfer_mail_at", "INTEGER"], ["expired_mail_at", "INTEGER"]]) {
+      if (haveO && haveO.has(name)) continue;
+      try { this.sql.exec(`ALTER TABLE orders ADD COLUMN ${name} ${def}`); } catch (_) { /* すでにある */ }
+    }
     // 利用者名簿（予約ごとに、利用者全員の氏名・住所・電話番号）
     this.sql.exec(`CREATE TABLE IF NOT EXISTS guests (
       booking_id TEXT NOT NULL, idx INTEGER NOT NULL,
@@ -539,18 +561,30 @@ export class BookingStore extends DurableObject {
     if (types.includes("Paypay")) req.paypay = { job_code: "CAPTURE", order_description: description };
     // Amazon Pay は、購入者への連絡先（サイトのURLとメールアドレス）の指定が必須。指定しないと仮売上になるので即時売上を明示する
     if (types.includes("Amazonpay")) req.amazonpay = { job_code: "CAPTURE", product_type: "pay_only", note_to_buyer: `${c.SITE_ORIGIN}/ ${amazon.email || c.CONTACT_EMAIL} `, ...(amazon.shipping ? { product_type: "pay_and_ship", amazonpay_shipping: amazon.shipping } : {}) };
+    // 銀行振込: 振込期限の日数。振込先を案内するメール（fincode から）も送ってもらう
+    if (types.includes("Virtualaccount")) req.virtualaccount = { payment_term_day: String(c.VA_TERM_DAYS), virtualaccount_reception_mail_send_flag: "1" };
     return req;
+  }
+  // 予約で銀行振込を選べるか（利用日の VA_CUTOFF_DAYS 日前までの申込みに限る）
+  transferOk(date) { return date >= addDays(todayJst(), this.cfg.VA_CUTOFF_DAYS); }
+  // 予約の決済画面に出す決済手段
+  bookTypes(date) {
+    const t = sessionTypes(this.cfg.PAY_TYPES);
+    return this.transferOk(date) ? t : sessionTypes(t.filter((x) => x !== "Virtualaccount"));
   }
   // 決済画面のURLを作る。指定した決済手段で作れなかったときは、条件をゆるめてやり直す（Amazon Pay の配送先なし → カードだけ）
   async openSession(build, types, amazon = {}) {
     const tries = [{ types, amazon }];
     if (types.includes("Amazonpay") && amazon.shipping) tries.push({ types, amazon: { ...amazon, shipping: null } });
-    if (types.length > 1 && types.includes("Card")) tries.push({ types: ["Card"], amazon: {} });
+    // 銀行振込つきで開けないときは、銀行振込を外してやり直す
+    const noVa = types.filter((x) => x !== "Virtualaccount");
+    if (noVa.length && noVa.length < types.length) tries.push({ types: noVa, amazon: { ...amazon, shipping: null } });
+    if (noVa.length > 1 && types.includes("Card")) tries.push({ types: ["Card"], amazon: {} });
     let r = { ok: false, status: 0, data: null }, first = null;
     for (let i = 0; i < tries.length; i++) {
       try { r = await this.fincode("POST", "/v1/sessions", build(tries[i].types, tries[i].amazon)); } catch (err) { r = { ok: false, status: 0, data: null }; console.error("fincode session error", err); }
       if (r.ok && r.data && r.data.link_url) {
-        if (i > 0 && tries[i].types.length < types.length) await this.payFallbackNotice(types, first);
+        if (i > 0 && tries[i].types.length < types.length) await this.payFallbackNotice(types, first, tries[i].types);
         return r;
       }
       console.error("fincode session failed", i, r.status, JSON.stringify(r.data));
@@ -559,12 +593,12 @@ export class BookingStore extends DurableObject {
     return r;
   }
   // カードだけでやり直したことを知らせる（1日1回まで）
-  async payFallbackNotice(types, r) {
+  async payFallbackNotice(types, r, used = ["Card"]) {
     const today = todayJst();
     const row = this.sql.exec("SELECT value FROM meta WHERE key='pay_fallback_day'").toArray()[0];
     if (row && row.value === today) return;
     this.sql.exec("INSERT INTO meta (key, value) VALUES ('pay_fallback_day', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", today);
-    await this.notify(`【確認】決済画面を ${types.map((t) => PAY_LABELS[t]).join("・")} で開けなかったため、クレジットカードだけで開きました。fincode で利用できる決済手段をご確認ください。（fincode の応答: ${r ? r.status : "-"} ${r && r.data ? JSON.stringify(r.data).slice(0, 300) : ""}）`);
+    await this.notify(`【確認】決済画面を ${types.map((t) => PAY_LABELS[t]).join("・")} で開けなかったため、${used.map((t) => PAY_LABELS[t]).join("・")}だけで開きました。fincode で利用できる決済手段をご確認ください。（fincode の応答: ${r ? r.status : "-"} ${r && r.data ? JSON.stringify(r.data).slice(0, 300) : ""}）`);
   }
 
   // 支払いの確定待ち（Amazon Pay の売上確定処理中など）の予約・注文を、しばらくの間 1分おきに確かめ直す
@@ -778,9 +812,9 @@ export class BookingStore extends DurableObject {
 
   // 決済済みかを fincode に問い合わせる。 'paid' | 'unpaid' | 'unknown'（通信失敗など）
   async paymentState(b, payTypes = this.cfg.PAY_TYPES) {
-    let unknown = false, processing = false;
-    // Google Pay で支払った予約は Google Pay の決済だけを見る。それ以外は、決済画面で選べる決済手段を順に見る
-    const types = b.pay_type === "Googlepay" || b.pay_type === "Applepay" ? [b.pay_type] : sessionTypes(payTypes);
+    let unknown = false, processing = false, late = false, gone = false, mismatch = false;
+    // Google Pay・Apple Pay で支払った予約、銀行振込の入金待ちの予約は、その決済だけを見る。それ以外は、決済画面で選べる決済手段を順に見る
+    const types = SINGLE_TYPES.includes(b.pay_type) ? [b.pay_type] : sessionTypes(payTypes);
     // 3Dセキュア認証や支払いの承認の途中でやめた決済は、仮押さえの期限から30分たったら未払いとして扱う（日付を空ける）
     const abandoned = Boolean(b.expires_at) && Date.now() > b.expires_at + 30 * 60000;
     for (const payType of types) {
@@ -790,6 +824,23 @@ export class BookingStore extends DurableObject {
       } catch (_) { unknown = true; continue; }
       if (r.ok && r.data) {
         const st = r.data.status;
+        if (payType === "Virtualaccount") {
+          // 銀行振込: 振込先を発行して入金を待っている → awaiting。入金済み → paid。期限切れ・取り消し → unpaid
+          const d = r.data;
+          const amountOk = [d.amount, d.billing_total_amount, d.billing_amount].some((v) => v !== undefined && v !== null && v !== "" && Number(v) === Number(b.amount));
+          if (st === "CAPTURED" && amountOk) return { state: "paid", payType, over: d.overpayment_flag === "1" };
+          if (st === "CAPTURED") { unknown = true; mismatch = true; }
+          else if (st === "AWAITING_CUSTOMER_PAYMENT") {
+            const term = fromFincodeDateTime(d.payment_term) || (b.pay_info && b.expires_at) || toUtcMs(addDays(todayJst(), this.cfg.VA_TERM_DAYS + 1)) - JST - 1000;
+            // 期限を過ぎても、入金の反映を待つあいだ（VA_GRACE_HOURS）は入金待ちのままにする
+            if (Date.now() <= term + this.cfg.VA_GRACE_HOURS * 3600000) return { state: "awaiting", payType, va: d, term };
+            gone = true;
+          } else if (st === "EXPIRED" || st === "CANCELED") {
+            gone = true;
+            if (d.expire_overpayment_flag === "1" || d.cancel_overpayment_flag === "1") late = true;
+          }
+          continue;
+        }
         if ((st === "CAPTURED" || st === "AUTHORIZED") && Number(r.data.amount) === Number(b.amount)) return { state: "paid", payType };
         // Amazon Pay は、購入者が支払いを承認したあと売上確定までに時間がかかることがある（AWAITING_PAYMENT_APPROVAL）
         if (st === "AWAITING_PAYMENT_APPROVAL") { unknown = true; processing = true; }
@@ -798,7 +849,136 @@ export class BookingStore extends DurableObject {
         unknown = true;
       }
     }
-    return { state: unknown ? "unknown" : "unpaid", processing };
+    return { state: unknown ? "unknown" : "unpaid", processing, late, gone, mismatch };
+  }
+
+  // ------------------------------------------------------------ 銀行振込（バーチャル口座）
+  // 振込先が発行された予約・注文を「入金待ち」にする: 振込先と期限を記録し、仮押さえを振込期限まで延ばし、案内メールを送る
+  async markTransfer(table, row, pay) {
+    const c = this.cfg, d = pay.va || {};
+    const info = { branchCode: d.va_branch_code || "", branchName: d.va_branch_name || "", accountNumber: d.va_account_number || "", accountName: d.va_account_name || "", term: pay.term, accessId: d.access_id || "" };
+    this.sql.exec(`UPDATE ${table === "orders" ? "orders" : "bookings"} SET pay_type='Virtualaccount', pay_info=?, expires_at=? WHERE id=? AND status='pending'`, JSON.stringify(info), pay.term, row.id);
+    const what = table === "orders" ? `グッズの注文 ${row.id}（${row.name} 様・${yen(row.amount)}円）` : `${this.kindJa(row)}予約 ${row.id}（${row.date}・${row.name} 様・${yen(row.amount)}円）`;
+    await this.notify(`【振込待ち】${what}は、銀行振込の入金待ちです（期限 ${this.termText(pay.term)}）。入金を確認すると自動で確定します。期限までに入金がなければ自動でキャンセルになります。`);
+    await this.kick(); // 振込先の案内メールを送る。以後、VA_WATCH_MIN 分おきに入金を確かめる
+  }
+  transferInfo(row) {
+    try { return row && row.pay_info ? JSON.parse(row.pay_info) : null; } catch (_) { return null; }
+  }
+  // 振込期限の表示（日本時間）
+  termText(ms) {
+    const p = jstParts(ms);
+    const ymd = `${p.getUTCFullYear()}-${pad(p.getUTCMonth() + 1)}-${pad(p.getUTCDate())}`;
+    return `${this.dateJa(ymd)} ${pad(p.getUTCHours())}:${pad(p.getUTCMinutes())}`;
+  }
+  // 入金待ちの振込先を取り消す（fincode 側の決済をキャンセルし、以後の振込を受け付けないようにする）
+  async cancelTransfer(row) {
+    const info = this.transferInfo(row);
+    if (!info || !info.accessId) return false;
+    try {
+      const r = await this.fincode("PUT", `/v1/payments/${encodeURIComponent(row.id)}/cancel`, { pay_type: "Virtualaccount", access_id: info.accessId });
+      if (!r.ok) console.error("transfer cancel failed", row.id, r.status, JSON.stringify(r.data));
+      return r.ok;
+    } catch (err) { console.error("transfer cancel error", row.id, err); return false; }
+  }
+  // 画面・メールに出す振込先
+  transferView(row) {
+    const info = this.transferInfo(row);
+    if (!info) return null;
+    return { bankName: this.cfg.VA_BANK_NAME, branchCode: info.branchCode, branchName: info.branchName, accountNumber: info.accountNumber, accountName: info.accountName, amount: row.amount, deadline: this.termText(info.term) };
+  }
+  transferLines(row) {
+    const v = this.transferView(row);
+    return [
+      "■ お振込先",
+      ...(v.bankName ? [`銀行名：${v.bankName}`] : []),
+      `支店名：${v.branchName}${v.branchCode ? `（支店コード ${v.branchCode}）` : ""}`,
+      `口座番号：${v.accountNumber}`,
+      `口座名義：${v.accountName}`,
+      `お振込金額：${yen(v.amount)}円`,
+      `お振込期限：${v.deadline} まで`, "",
+      "※ このお申込み専用の振込先です。振込先の詳細は、お申込み時の決済画面と、決済サービス「fincode byGMO」からのご案内メールでもご確認いただけます。",
+      "※ お振込金額は、上記と同じ金額でお願いします。金額が異なると、入金を確認できない場合があります。",
+      "※ 振込手数料は、お客様のご負担となります。",
+    ];
+  }
+  // 入金待ち（と、期限切れから日の浅いもの）の件数
+  transferCount() {
+    const since = Date.now() - this.cfg.VA_LATE_DAYS * 86400000;
+    const w = "pay_type='Virtualaccount' AND pay_info IS NOT NULL AND (status='pending' OR (status IN ('expired','canceled') AND expires_at > ?))";
+    return this.sql.exec(`SELECT (SELECT COUNT(*) FROM bookings WHERE ${w}) + (SELECT COUNT(*) FROM orders WHERE ${w}) AS n`, since, since).one().n;
+  }
+  // 入金待ちの予約・注文を確かめ直す（VA_WATCH_MIN 分に1回まで）。期限切れのあとに届いた入金も見つける
+  async vaWatch(force = false) {
+    if (!this.env.FINCODE_SECRET_KEY) return;
+    const every = this.cfg.VA_WATCH_MIN * 60000, last = Number(this.metaGet("va_checked_at") || 0);
+    if (!force && Date.now() - last < every - 30000) {
+      if (this.transferCount() > 0) await this.kick(last + every);
+      return;
+    }
+    if (this.transferCount() === 0) return;
+    this.metaSet("va_checked_at", Date.now());
+    const since = Date.now() - this.cfg.VA_LATE_DAYS * 86400000;
+    const w = "pay_type='Virtualaccount' AND pay_info IS NOT NULL AND (status='pending' OR (status IN ('expired','canceled') AND expires_at > ?)) ORDER BY created_at DESC LIMIT 50";
+    for (const b of this.sql.exec(`SELECT * FROM bookings WHERE ${w}`, since).toArray()) await this.reconcile(b);
+    for (const o of this.sql.exec(`SELECT * FROM orders WHERE ${w}`, since).toArray()) await this.reconcileOrder(o);
+    if (this.transferCount() > 0) await this.kick(Date.now() + every);
+  }
+  // 取り消した（管理ページでキャンセルした）入金待ちに、あとから入金があった場合に知らせる。自動では確定しない
+  async canceledTransferCheck(table, row, payTypes) {
+    if (!(row.pay_type === "Virtualaccount" && row.pay_info)) return row.status;
+    const pay = await this.paymentState(row, payTypes);
+    if (!pay.late && pay.state !== "paid") return row.status;
+    const t = table === "orders" ? "orders" : "bookings";
+    this.sql.exec(`UPDATE ${t} SET status='paid_late' WHERE id=? AND status='canceled'`, row.id);
+    await this.notify(`【要対応】取り消し済みの${t === "orders" ? `グッズの注文 ${row.id}（${row.name} 様）` : `${this.kindJa(row)}予約 ${row.id}（${row.date}・${row.name} 様）`}に、銀行振込の入金がありました。fincode の管理画面で入金を確認し、返金などの対応をお願いします。`);
+    return "paid_late";
+  }
+  // 入金待ち・期限切れに共通の処理。戻り値が null でなければ、それを reconcile の結果として返す
+  async transferStep(table, row, pay, info, free) {
+    const t = table === "orders" ? "orders" : "bookings";
+    const what = t === "orders" ? `グッズの注文 ${row.id}（${row.name} 様）` : `${this.kindJa(row)}予約 ${row.id}（${row.date}・${row.name} 様）`;
+    if (pay.mismatch && !this.metaGet(`va_mismatch_${row.id}`)) {
+      this.metaSet(`va_mismatch_${row.id}`, Date.now());
+      await this.notify(`【要確認】${what}に銀行振込の入金がありましたが、金額が申込み（${yen(row.amount)}円）と一致しません。fincode の管理画面でご確認ください。`);
+    }
+    if (pay.state === "awaiting") {
+      if (row.status === "pending") {
+        info.awaiting = true;
+        if (!row.pay_info) await this.markTransfer(t, row, pay);
+        return "pending";
+      }
+      if (row.status === "expired" || row.status === "released") {
+        // 仮押さえが外れたあとに振込先が発行された場合: まだ空いていれば入金待ちに戻す。埋まっていれば振込先を取り消す
+        let revived = false;
+        try {
+          if (free()) { this.sql.exec(`UPDATE ${t} SET status='pending' WHERE id=?`, row.id); revived = true; }
+        } catch (_) { /* 同じ日付の予約が入っている */ }
+        if (revived) {
+          info.awaiting = true;
+          await this.markTransfer(t, { ...row, status: "pending" }, pay);
+          return "pending";
+        }
+        const canceled = await this.cancelTransfer({ ...row, pay_info: JSON.stringify({ accessId: (pay.va || {}).access_id || "" }) });
+        this.sql.exec(`UPDATE ${t} SET status='failed' WHERE id=?`, row.id);
+        await this.notify(`【要対応】${what}は、仮押さえが外れたあとに銀行振込の振込先が発行されましたが、日付が埋まっているため受け付けられません。${canceled ? "振込先は取り消しました。" : "fincode の管理画面で、この決済を取り消してください。"}お客様へのご連絡をお願いします。`);
+        return "failed";
+      }
+    }
+    // 期限切れ・取り消しのあとに入金があった（売上にはなっていない）→ 返金などの対応が必要
+    if (pay.late && row.status === "expired") {
+      this.sql.exec(`UPDATE ${t} SET status='paid_late' WHERE id=? AND status='expired'`, row.id);
+      await this.notify(`【要対応】${what}は、振込期限を過ぎてから入金がありました。お申込みは期限切れでキャンセル済みです。fincode の管理画面で入金を確認し、返金またはご予約の取り直しをお願いします。`);
+      return "paid_late";
+    }
+    // 振込期限までに入金がなかった（または fincode 側で期限切れ・取り消しになった）
+    if (pay.state === "unpaid" && row.status === "pending" && row.pay_info && (pay.gone || (row.expires_at && row.expires_at < Date.now()))) {
+      this.sql.exec(`UPDATE ${t} SET status='expired' WHERE id=? AND status='pending'`, row.id);
+      await this.notify(`【振込期限切れ】${what}は、期限までに入金がなかったため自動でキャンセルしました。${t === "orders" ? "" : "日付は空きに戻っています。"}`);
+      await this.kick(); // 期限切れのお知らせメールを送る
+      return "expired";
+    }
+    return null;
   }
 
   // 仮押さえ中・解放済みの予約について、決済が済んでいないかを確認して状態を進める
@@ -806,9 +986,14 @@ export class BookingStore extends DurableObject {
   async reconcile(b, info = {}) {
     const now = Date.now();
     info.processing = false;
-    if (b.status === "confirmed" || b.status === "canceled" || b.status === "paid_conflict" || b.status === "failed") return b.status;
+    info.awaiting = false;
+    if (b.status === "canceled") return this.canceledTransferCheck("bookings", b, this.cfg.PAY_TYPES);
+    if (b.status === "confirmed" || b.status === "canceled" || b.status === "paid_conflict" || b.status === "paid_late" || b.status === "failed") return b.status;
     const pay = await this.paymentState(b);
     if (pay.processing) { info.processing = true; await this.markRecheck(); }
+    const step = await this.transferStep("bookings", b, pay, info, () => this.ownFree(b.kind, b.date, b.nights, b.id));
+    if (step) return step;
+    if (pay.state === "paid" && pay.over) await this.notify(`【要確認】${this.kindJa(b)}予約 ${b.id}（${b.date}・${b.name} 様）に、銀行振込の入金が重複して届いています。fincode の管理画面で確認し、重複分の返金をお願いします。`);
     if (pay.state === "paid") {
       if (b.status === "pending") {
         this.sql.exec("UPDATE bookings SET status='confirmed', confirmed_at=?, pay_type=? WHERE id=? AND status='pending'", now, pay.payType, b.id);
@@ -961,6 +1146,90 @@ export class BookingStore extends DurableObject {
   rosterNotice(b) { return b.kind === "stay" ? BookingStore.ROSTER_NOTICE_STAY : BookingStore.ROSTER_NOTICE; }
   static get STAY_CANCEL_LINES() {
     return ["チェックイン日の14日前まで：宿泊料金の20%", "13日前〜7日前：50%", "6日前〜前日：75%", "当日・ご連絡なしの不泊：100%"];
+  }
+
+  // 銀行振込: 振込先のご案内（予約）
+  transferMail(b) {
+    const c = this.cfg;
+    const lines = [
+      `${b.name} 様`, "",
+      "このたびは、KOMA HOUSE にお申込みいただき、ありがとうございます。",
+      "お支払い方法に銀行振込をお選びいただきましたので、振込先をご案内します。",
+      "ご入金を確認できた時点で、ご予約の確定となります（現時点では、ご予約は確定していません）。", "",
+      ...this.transferLines(b), "",
+      "■ ご入金の確認とご予約の確定",
+      "ご入金を確認でき次第、ご予約確定のメールをお送りします。",
+      "期限までにご入金を確認できない場合、お申込みは自動的にキャンセルとなり、日程の確保は解除されます。", "",
+      "■ お申込み内容",
+      ...this.summaryLines(b),
+      `お支払い金額：${yen(b.amount)}円（税込）`, "",
+      `お申込みの取り消しやご不明な点は、このメールへの返信、または公式LINE（${c.CONTACT_LINE}）でご連絡ください。`, "",
+      ...this.signature(),
+    ];
+    return { to: b.email, subject: "【KOMA HOUSE】お振込みのご案内（ご予約はまだ確定していません）", text: lines.join("\n") };
+  }
+  // 銀行振込: 期限切れのお知らせ（予約）
+  transferExpiredMail(b) {
+    const c = this.cfg, v = this.transferView(b);
+    const lines = [
+      `${b.name} 様`, "",
+      "KOMA HOUSE にお申込みいただき、ありがとうございました。",
+      `お振込期限（${v.deadline}）までにご入金を確認できなかったため、下記のお申込みはキャンセルとなりました。日程の確保も解除されています。`, "",
+      "■ キャンセルとなったお申込み",
+      ...this.summaryLines(b), "",
+      "あらためてご利用をご希望の場合は、お手数ですが、サイトからもう一度お申込みください。",
+      `${c.SITE_ORIGIN}/${b.kind === "stay" ? "stay" : "dayuse"}/`, "",
+      "すでにお振込みいただいている場合は、行き違いの可能性があります。お手数ですが、このメールへの返信でお知らせください。", "",
+      ...this.signature(),
+    ];
+    return { to: b.email, subject: "【KOMA HOUSE】お振込期限を過ぎたため、お申込みをキャンセルしました", text: lines.join("\n") };
+  }
+  // 銀行振込: 振込先のご案内（グッズ）
+  orderTransferMail(o) {
+    const c = this.cfg;
+    const lines = [
+      `${o.name} 様`, "",
+      "このたびは、KOMA HOUSE のオリジナルグッズをお申込みいただき、ありがとうございます。",
+      "お支払い方法に銀行振込をお選びいただきましたので、振込先をご案内します。",
+      "ご入金を確認できた時点で、ご注文の確定となります（現時点では、ご注文は確定していません）。", "",
+      ...this.transferLines(o), "",
+      "■ ご入金の確認とご注文の確定",
+      "ご入金を確認でき次第、ご注文確定のメールをお送りし、発送の準備に入ります。",
+      "期限までにご入金を確認できない場合、お申込みは自動的にキャンセルとなります。", "",
+      "■ お申込み内容",
+      `注文番号：${o.id}`,
+      `商品：${GOODS_ITEM.name}（${GOODS_ITEM.variant}）`,
+      `数量：${o.qty}着`,
+      `お支払い金額：${yen(o.amount)}円（税込・送料${o.shipping ? `${yen(o.shipping)}円を含む` : "無料"}）`, "",
+      `ご不明な点は、このメールへの返信、または ${c.GOODS_EMAIL} までご連絡ください。`, "",
+      "――――――――――――",
+      "KOMA HOUSE（運営：IDSM合同会社）",
+      "千葉県木更津市文京2丁目6番6号",
+      c.GOODS_EMAIL,
+      "https://koma-house.com/goods/",
+    ];
+    return { to: o.email, subject: "【KOMA HOUSE】お振込みのご案内（ご注文はまだ確定していません）", text: lines.join("\n"), replyTo: c.GOODS_EMAIL, bcc: c.GOODS_EMAIL };
+  }
+  // 銀行振込: 期限切れのお知らせ（グッズ）
+  orderTransferExpiredMail(o) {
+    const c = this.cfg, v = this.transferView(o);
+    const lines = [
+      `${o.name} 様`, "",
+      "KOMA HOUSE のオリジナルグッズをお申込みいただき、ありがとうございました。",
+      `お振込期限（${v.deadline}）までにご入金を確認できなかったため、下記のお申込みはキャンセルとなりました。`, "",
+      "■ キャンセルとなったお申込み",
+      `注文番号：${o.id}`,
+      `商品：${GOODS_ITEM.name}（${GOODS_ITEM.variant}） ${o.qty}着`, "",
+      "あらためてご購入をご希望の場合は、お手数ですが、サイトからもう一度お申込みください。",
+      "https://koma-house.com/goods/", "",
+      "すでにお振込みいただいている場合は、行き違いの可能性があります。お手数ですが、このメールへの返信でお知らせください。", "",
+      "――――――――――――",
+      "KOMA HOUSE（運営：IDSM合同会社）",
+      "千葉県木更津市文京2丁目6番6号",
+      c.GOODS_EMAIL,
+      "https://koma-house.com/goods/",
+    ];
+    return { to: o.email, subject: "【KOMA HOUSE】お振込期限を過ぎたため、お申込みをキャンセルしました", text: lines.join("\n"), replyTo: c.GOODS_EMAIL, bcc: c.GOODS_EMAIL };
   }
 
   // 宿泊の予約完了メール
@@ -1283,6 +1552,18 @@ export class BookingStore extends DurableObject {
   async alarm() {
     try { await this.processMail(); } catch (err) { console.error("mail alarm failed", err && err.stack ? err.stack : err); await this.ctx.storage.setAlarm(Date.now() + this.cfg.MAIL_RETRY_MIN * 60000); }
     try { await this.recheckPending(); } catch (err) { console.error("recheck failed", err && err.stack ? err.stack : err); }
+    try { await this.vaWatch(); } catch (err) { console.error("transfer watch failed", err && err.stack ? err.stack : err); }
+    try { await this.holdWatch(); } catch (err) { console.error("hold watch failed", err && err.stack ? err.stack : err); }
+  }
+  // 銀行振込を選べるとき: 決済画面で振込先を発行したままページに戻らなかった人も「入金待ち」にできるよう、
+  // 仮押さえの期限が来たら（誰もサイトを開いていなくても）決済の状態を確かめる
+  transferEnabled() { return this.cfg.PAY_TYPES.includes("Virtualaccount") || this.cfg.GOODS_PAY_TYPES.includes("Virtualaccount"); }
+  async holdWatch() {
+    if (!this.transferEnabled() || !this.env.FINCODE_SECRET_KEY) return;
+    const q = "SELECT MIN(expires_at) AS t FROM (SELECT expires_at FROM bookings WHERE status='pending' AND pay_info IS NULL AND session_id IS NOT NULL UNION ALL SELECT expires_at FROM orders WHERE status='pending' AND pay_info IS NULL AND session_id IS NOT NULL)";
+    if (this.sql.exec(q).one().t && this.sql.exec(q).one().t < Date.now()) await this.sweep(true);
+    const t = this.sql.exec(q).one().t;
+    if (t) await this.kick(Math.max(t, Date.now()) + 60000);
   }
 
   // 未送信の予約完了メール・前日メールを送る。失敗した分は MAIL_RETRY_MIN 分後にやり直す（8回まで）。
@@ -1355,6 +1636,29 @@ export class BookingStore extends DurableObject {
         } catch (err) {
           failed = true;
           console.error("precheck mail failed", row.id, err);
+        }
+      }
+    }
+    // 銀行振込: 振込先の案内メール（入金待ちになったとき）と、期限切れのお知らせメール
+    if (this.mailReady()) {
+      const jobs = [
+        ["bookings", "status='pending' AND transfer_mail_at IS NULL", "transfer_mail_at", (r) => this.transferMail(r)],
+        ["bookings", "status='expired' AND transfer_mail_at IS NOT NULL AND expired_mail_at IS NULL", "expired_mail_at", (r) => this.transferExpiredMail(r)],
+        ["orders", "status='pending' AND transfer_mail_at IS NULL", "transfer_mail_at", (r) => this.orderTransferMail(r)],
+        ["orders", "status='expired' AND transfer_mail_at IS NOT NULL AND expired_mail_at IS NULL", "expired_mail_at", (r) => this.orderTransferExpiredMail(r)],
+      ];
+      for (const [table, where, col, build] of jobs) {
+        for (const row of this.sql.exec(`SELECT * FROM ${table} WHERE pay_type='Virtualaccount' AND pay_info IS NOT NULL AND email IS NOT NULL AND email != '' AND mail_attempts < ? AND ${where} ORDER BY created_at LIMIT 20`, MAX_ATTEMPTS).toArray()) {
+          try {
+            await this.sendMail(build(row));
+            this.sql.exec(`UPDATE ${table} SET ${col}=?, mail_attempts=0, mail_error=NULL WHERE id=?`, Date.now(), row.id);
+          } catch (err) {
+            failed = true;
+            const attempts = (row.mail_attempts || 0) + 1;
+            console.error("transfer mail failed", row.id, attempts, err);
+            this.sql.exec(`UPDATE ${table} SET mail_attempts=?, mail_error=? WHERE id=?`, attempts, String(err && err.message ? err.message : err).slice(0, 300), row.id);
+            if (attempts >= MAX_ATTEMPTS) await this.notify(`【要対応】${table === "orders" ? "グッズの注文" : "予約"} ${row.id}（${row.name} 様）への銀行振込のご案内メールを送れませんでした。お客様へ直接ご連絡ください。`);
+          }
         }
       }
     }
@@ -1449,6 +1753,8 @@ export class BookingStore extends DurableObject {
       earlyPerHour: c.EARLY_PER_HOUR, earlyMaxHours: c.EARLY_MAX_HOURS, windowDays: c.WINDOW_DAYS,
       minLeadDays: c.MIN_LEAD_DAYS, refundDays: c.REFUND_DAYS, maxGuests: c.MAX_GUESTS, mode: c.FINCODE_ENV,
       payLabels: this.payLabels(c.PAY_TYPES), googlePay: this.googlePayConfig(c.PAY_TYPES), applePay: this.applePayConfig(c.PAY_TYPES),
+      // 銀行振込を選べるとき: 振込期限の日数と、利用日の何日前までの申込みで選べるか
+      transfer: c.PAY_TYPES.includes("Virtualaccount") ? { termDays: c.VA_TERM_DAYS, cutoffDays: c.VA_CUTOFF_DAYS } : null,
       // Google Pay を出せない理由の手がかり（fincode の応答の番号とエラーコードだけ。ショップIDが取れたら空になる）
       googlePayDiag: c.PAY_TYPES.includes("Googlepay") && !this.metaGet(`shop_id_${c.FINCODE_ENV}`) ? this.metaGet("shop_id_diag") || "" : undefined,
       petFee: c.PET_FEE, petFeeLarge: c.PET_FEE_LARGE, petMax: c.PET_MAX, petLargeMax: c.PET_LARGE_MAX,
@@ -1575,11 +1881,22 @@ export class BookingStore extends DurableObject {
     // 同じメールアドレスの未決済の仮押さえは、新しい予約に置き換える（やり直しのため）
     for (const old of this.sql.exec("SELECT * FROM bookings WHERE status='pending' AND lower(email)=?", email.toLowerCase()).toArray()) {
       const st = await this.reconcile(old);
-      if (st === "pending") this.sql.exec("UPDATE bookings SET status='released' WHERE id=? AND status='pending'", old.id);
+      if (st !== "pending") continue;
+      const cur = this.get(old.id);
+      if (cur.pay_info) {
+        // 銀行振込の入金待ち: 今回の日程をふさいでいるとき（同じ日程でのやり直し）だけ、振込先を取り消して置き換える。別の日程の予約ならそのまま残す
+        const k = stay ? "stay" : "dayuse";
+        if (this.ownFree(k, date, nights) || !this.ownFree(k, date, nights, cur.id)) continue;
+        await this.cancelTransfer(cur);
+        this.sql.exec("UPDATE bookings SET status='expired', expired_mail_at=-1 WHERE id=? AND status='pending'", cur.id);
+        await this.notify(`【振込待ちの取り消し】${this.kindJa(cur)}予約 ${cur.id}（${cur.date}・${cur.name} 様）は、同じお客様が同じ日程で申込みをやり直したため、振込先を取り消しました。`);
+        continue;
+      }
+      this.sql.exec("UPDATE bookings SET status='released' WHERE id=? AND status='pending'", old.id);
     }
     // 同じ接続元からの仮押さえは同時に3件まで（いたずら対策）
     const ipHash = (await sha256Hex(`${request.headers.get("cf-connecting-ip") || "unknown"}|koma-dayuse`)).slice(0, 32);
-    if (this.sql.exec("SELECT COUNT(*) AS n FROM bookings WHERE status='pending' AND ip_hash=?", ipHash).one().n >= 3) {
+    if (this.sql.exec("SELECT COUNT(*) AS n FROM bookings WHERE status='pending' AND pay_info IS NULL AND ip_hash=?", ipHash).one().n >= 3) {
       return json({ ok: false, error: "too_many", message: "お手続き中のご予約があります。しばらくしてからお試しください。" }, 429);
     }
 
@@ -1668,12 +1985,13 @@ export class BookingStore extends DurableObject {
       },
     }, types, `KOMA HOUSE ${stay ? "宿泊" : "日帰り"} ${date}`, amazon);
 
-    const r = await this.openSession(build, sessionTypes(c.PAY_TYPES));
+    const r = await this.openSession(build, this.bookTypes(date));
     if (!r.ok || !r.data || !r.data.link_url) {
       this.sql.exec("UPDATE bookings SET status='failed' WHERE id=?", id);
       return json({ ok: false, error: "payment_unavailable", message: "決済画面を開けませんでした。時間をおいてお試しください。" }, 502);
     }
     this.sql.exec("UPDATE bookings SET session_id=?, link_url=? WHERE id=?", r.data.id || null, r.data.link_url, id);
+    if (this.transferEnabled()) await this.kick(expiresAt + 6 * 60000);
     return json({ ok: true, id, redirect: r.data.link_url, amount });
   }
 
@@ -1698,6 +2016,8 @@ export class BookingStore extends DurableObject {
     const base = b.kind === "stay" ? "/stay/" : "/dayuse/";
     if (st === "confirmed") return redirect(`${base}thanks/?${q}`);
     const pq = this.previewQuery(this.whatOf(b));
+    // 銀行振込を選んだとき: 振込先の案内を出す（入金を確認するまで、予約は確定しない）
+    if (st === "pending" && info.awaiting) return redirect(`${base}?pay=transfer&${q}${pq ? `&${pq}` : ""}`);
     return redirect(`${base}?pay=${st === "paid_conflict" ? "conflict" : info.processing ? "processing" : "pending"}&${q}${pq ? `&${pq}` : ""}`);
   }
 
@@ -1712,6 +2032,8 @@ export class BookingStore extends DurableObject {
     const pq = this.previewQuery(this.whatOf(b));
     // 支払いは承認済みで確定の反映を待っているときは、中止の扱いにしない（日付の仮押さえも外さない）
     if (st === "pending" && info.processing) return redirect(`${base}?pay=processing&${q}${pq ? `&${pq}` : ""}`);
+    // 銀行振込の入金待ちのときも、中止の扱いにしない
+    if (st === "pending" && info.awaiting) return redirect(`${base}?pay=transfer&${q}${pq ? `&${pq}` : ""}`);
     if (st === "pending") this.sql.exec("UPDATE bookings SET status='released' WHERE id=? AND status='pending'", b.id);
     // f=1: 3Dセキュア認証や決済に失敗して戻ってきたとき（Google Pay）
     return redirect(`${base}?pay=${url.searchParams.get("f") === "1" ? "failed" : "canceled"}${pq ? `&${pq}` : ""}`);
@@ -1726,12 +2048,12 @@ export class BookingStore extends DurableObject {
     return json({
       ok: true,
       booking: {
-        id: b.id, status: st, processing: st === "pending" && info.processing, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR,
+        id: b.id, status: st, processing: st === "pending" && info.processing, awaiting: st === "pending" && info.awaiting, transfer: st === "pending" && info.awaiting ? this.transferView(this.get(b.id)) : null, date: b.date, dow: dowOf(b.date), startHour: c.START_HOUR - b.early_hours, endHour: c.END_HOUR,
         kind: b.kind, nights: b.nights, ...this.whenLabels(b),
         earlyHours: b.early_hours, guests: b.guests, name: b.name, email: b.email, amount: b.amount,
         pets: this.petsLabel(b).replace("ペットなし", "なし"), rosterDone: Boolean(b.roster_done_at),
         petRequired: this.petCount(b) > 0, petDone: Boolean(b.pet_done_at),
-        resumeUrl: st === "pending" && b.expires_at > Date.now() ? b.link_url : null,
+        resumeUrl: st === "pending" && !info.awaiting && b.expires_at > Date.now() ? b.link_url : null,
       },
       config: this.publicConfig(),
     });
@@ -1916,7 +2238,7 @@ export class BookingStore extends DurableObject {
   // ------------------------------------------------------------ AirHost 取り込み用 iCal
   // 確定した日帰り予約は「前夜」と「当夜」を、確定した宿泊予約はその泊を塞ぐ（個人情報は含めない）
   handleIcal() {
-    const rows = this.sql.exec("SELECT id,date,kind,nights,confirmed_at,created_at FROM bookings WHERE status='confirmed' AND date >= ? ORDER BY date", addDays(todayJst(), -10)).toArray();
+    const rows = this.sql.exec("SELECT id,date,kind,nights,confirmed_at,created_at FROM bookings WHERE (status='confirmed' OR (status='pending' AND pay_type='Virtualaccount' AND pay_info IS NOT NULL)) AND date >= ? ORDER BY date", addDays(todayJst(), -10)).toArray();
     const stamp = (ms) => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
     const out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KOMA HOUSE//Day Use//JA", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:KOMA HOUSE 自社サイト予約"];
     for (const r of rows) {
@@ -2006,6 +2328,7 @@ export class BookingStore extends DurableObject {
     return json({
       ok: true, ready: this.goodsReady(), mode: c.FINCODE_ENV, open: this.isOpen("goods"), access: this.access("goods", url.searchParams.get("preview")),
       payLabels: this.payLabels(c.GOODS_PAY_TYPES), googlePay: this.googlePayConfig(c.GOODS_PAY_TYPES), applePay: this.applePayConfig(c.GOODS_PAY_TYPES),
+      transfer: c.GOODS_PAY_TYPES.includes("Virtualaccount") ? { termDays: c.VA_TERM_DAYS } : null,
       item: { ...GOODS_ITEM, price: c.GOODS_PRICE, shipping: c.GOODS_SHIPPING, freeShippingQty: c.GOODS_FREE_SHIPPING_QTY, maxQty: c.GOODS_MAX_QTY },
     });
   }
@@ -2013,9 +2336,14 @@ export class BookingStore extends DurableObject {
   async reconcileOrder(o, info = {}) {
     const now = Date.now();
     info.processing = false;
-    if (o.status === "confirmed" || o.status === "canceled" || o.status === "failed") return o.status;
+    info.awaiting = false;
+    if (o.status === "canceled") return this.canceledTransferCheck("orders", o, this.cfg.GOODS_PAY_TYPES);
+    if (o.status === "confirmed" || o.status === "canceled" || o.status === "paid_late" || o.status === "failed") return o.status;
     const pay = await this.paymentState(o, this.cfg.GOODS_PAY_TYPES);
     if (pay.processing) { info.processing = true; await this.markRecheck(); }
+    const step = await this.transferStep("orders", o, pay, info, () => true);
+    if (step) return step;
+    if (pay.state === "paid" && pay.over) await this.notify(`【要確認】グッズの注文 ${o.id}（${o.name} 様）に、銀行振込の入金が重複して届いています。fincode の管理画面で確認し、重複分の返金をお願いします。`);
     if (pay.state === "paid") {
       this.sql.exec("UPDATE orders SET status='confirmed', confirmed_at=?, pay_type=? WHERE id=? AND status IN ('pending','expired','released')", now, pay.payType, o.id);
       await this.notify(`【グッズの注文が入りました】${GOODS_ITEM.name} ×${o.qty}／${yen(o.amount)}円\n${o.name} 様\n〒${o.zip} ${o.address}\nTEL ${o.phone}／${o.email}\n注文番号 ${o.id}${o.note ? `\n備考: ${o.note}` : ""}`);
@@ -2069,11 +2397,12 @@ export class BookingStore extends DurableObject {
     // 同じメールアドレスの未決済の注文は、新しい注文に置き換える（やり直しのため）
     for (const old of this.sql.exec("SELECT * FROM orders WHERE status='pending' AND lower(email)=?", email.toLowerCase()).toArray()) {
       const st = await this.reconcileOrder(old);
-      if (st === "pending") this.sql.exec("UPDATE orders SET status='released' WHERE id=? AND status='pending'", old.id);
+      // 銀行振込の入金待ちの注文は、置き換えずに残す（振り込まれる可能性があるため）
+      if (st === "pending" && !this.getOrder(old.id).pay_info) this.sql.exec("UPDATE orders SET status='released' WHERE id=? AND status='pending'", old.id);
     }
     // 同じ接続元からの未決済の注文は同時に3件まで（いたずら対策）
     const ipHash = (await sha256Hex(`${request.headers.get("cf-connecting-ip") || "unknown"}|koma-goods`)).slice(0, 32);
-    if (this.sql.exec("SELECT COUNT(*) AS n FROM orders WHERE status='pending' AND ip_hash=?", ipHash).one().n >= 3) {
+    if (this.sql.exec("SELECT COUNT(*) AS n FROM orders WHERE status='pending' AND pay_info IS NULL AND ip_hash=?", ipHash).one().n >= 3) {
       return json({ ok: false, error: "too_many", message: "お手続き中のご注文があります。しばらくしてからお試しください。" }, 429);
     }
 
@@ -2125,6 +2454,7 @@ export class BookingStore extends DurableObject {
       return json({ ok: false, error: "payment_unavailable", message: "決済画面を開けませんでした。時間をおいてお試しください。" }, 502);
     }
     this.sql.exec("UPDATE orders SET session_id=?, link_url=? WHERE id=?", r.data.id || null, r.data.link_url, id);
+    if (this.transferEnabled()) await this.kick(expiresAt + 6 * 60000);
     return json({ ok: true, id, redirect: r.data.link_url, amount: quote.total });
   }
 
@@ -2140,6 +2470,8 @@ export class BookingStore extends DurableObject {
     }
     const q = `b=${o.id}&k=${o.token}`;
     if (st === "confirmed") return redirect(this.goodsPage("thanks/", q));
+    // 銀行振込を選んだとき: 振込先の案内を出す（入金を確認するまで、注文は確定しない）
+    if (st === "pending" && info.awaiting) return redirect(this.goodsPage("", `pay=transfer&${q}`));
     if (canceled && !(st === "pending" && info.processing)) {
       if (st === "pending") this.sql.exec("UPDATE orders SET status='released' WHERE id=? AND status='pending'", o.id);
       return redirect(this.goodsPage("", url.searchParams.get("f") === "1" ? "pay=failed" : "pay=canceled"));
@@ -2156,10 +2488,10 @@ export class BookingStore extends DurableObject {
     return json({
       ok: true, mode: this.cfg.FINCODE_ENV,
       order: {
-        id: o.id, status: st, processing: st === "pending" && info.processing, item: GOODS_ITEM.name, variant: GOODS_ITEM.variant, qty: o.qty,
+        id: o.id, status: st, processing: st === "pending" && info.processing, awaiting: st === "pending" && info.awaiting, transfer: st === "pending" && info.awaiting ? this.transferView(o) : null, item: GOODS_ITEM.name, variant: GOODS_ITEM.variant, qty: o.qty,
         unitPrice: o.unit_price, items: o.unit_price * o.qty, shipping: o.shipping, amount: o.amount,
         name: o.name, email: o.email, zip: o.zip, address: o.address,
-        resumeUrl: st === "pending" && o.link_url && o.expires_at > Date.now() ? o.link_url : null,
+        resumeUrl: st === "pending" && !info.awaiting && o.link_url && o.expires_at > Date.now() ? o.link_url : null,
       },
     });
   }
@@ -2243,8 +2575,9 @@ export class BookingStore extends DurableObject {
     if (path === "/admin/orders" && request.method === "GET") {
       await this.ensureShopId();
       await this.sweep(true);
+      try { await this.vaWatch(true); } catch (err) { console.error("transfer watch failed", err); }
       await this.ensureMailScheduled();
-      const rows = this.sql.exec("SELECT id,status,item,qty,unit_price,shipping,amount,name,email,phone,zip,address,note,pay_type,created_at,confirmed_at,canceled_at,shipped_at,mail_at,mail_attempts,mail_error FROM orders WHERE status IN ('confirmed','pending','canceled') ORDER BY created_at DESC LIMIT 300").toArray();
+      const rows = this.sql.exec("SELECT id,status,item,qty,unit_price,shipping,amount,name,email,phone,zip,address,note,pay_type,created_at,confirmed_at,canceled_at,shipped_at,mail_at,mail_attempts,mail_error,expires_at,(pay_type='Virtualaccount' AND pay_info IS NOT NULL) AS transfer FROM orders WHERE status IN ('confirmed','pending','canceled','paid_late') ORDER BY created_at DESC LIMIT 300").toArray();
       return json({ ok: true, orders: rows, item: GOODS_ITEM, status: { ready: this.goodsReady(), mode: this.cfg.FINCODE_ENV, open: this.isOpen("goods"), payTypes: this.payLabels(this.cfg.GOODS_PAY_TYPES) } });
     }
     if (path.startsWith("/admin/orders/") && request.method === "POST") {
@@ -2258,7 +2591,8 @@ export class BookingStore extends DurableObject {
         return json({ ok: true });
       }
       if (path === "/admin/orders/cancel") {
-        // 記録上の取り消し。返金は fincode の管理画面で行う
+        // 記録上の取り消し。返金は fincode の管理画面で行う。銀行振込の入金待ちなら、振込先も取り消す
+        if (o.status === "pending" && o.pay_info) await this.cancelTransfer(o);
         this.sql.exec("UPDATE orders SET status='canceled', canceled_at=? WHERE id=? AND status IN ('confirmed','pending')", Date.now(), o.id);
         return json({ ok: true });
       }
@@ -2273,8 +2607,9 @@ export class BookingStore extends DurableObject {
     if (path === "/admin/bookings" && request.method === "GET") {
       await this.ensureShopId();
       await this.sweep(true);
+      try { await this.vaWatch(true); } catch (err) { console.error("transfer watch failed", err); }
       await this.ensureMailScheduled();
-      const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,pet_done_at,pet_mode,precheck_r1_at,precheck_r2_at,precheck_alert_at,checkin_mail_at,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count,(SELECT COUNT(*) FROM pet_files f WHERE f.booking_id=bookings.id) AS pet_files FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
+      const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,pet_done_at,pet_mode,precheck_r1_at,precheck_r2_at,precheck_alert_at,checkin_mail_at,expires_at,(pay_type='Virtualaccount' AND pay_info IS NOT NULL) AS transfer,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count,(SELECT COUNT(*) FROM pet_files f WHERE f.booking_id=bookings.id) AS pet_files FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict','paid_late') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
       let airhost = null, airhostList = null;
       try {
         if (this.env.AIRHOST_ICAL_URL) {
@@ -2318,6 +2653,8 @@ export class BookingStore extends DurableObject {
       if (path === "/admin/cancel") {
         const b = this.get(String(body.id || ""));
         if (!b) return json({ ok: false, error: "not_found" }, 404);
+        // 銀行振込の入金待ちなら、振込先も取り消す（取り消したあとに振り込まれないように）
+        if (b.status === "pending" && b.pay_info) await this.cancelTransfer(b);
         this.sql.exec("UPDATE bookings SET status='canceled', canceled_at=? WHERE id=?", Date.now(), b.id);
         return json({ ok: true });
       }
