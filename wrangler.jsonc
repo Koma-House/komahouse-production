@@ -34,6 +34,8 @@
     "DAYUSE_OPEN": "0",
     "STAY_OPEN": "0",
     "GOODS_OPEN": "0",
+    // RemoteLOCK API 連携: 玄関の錠（KOMA HOUSE・WEST E06）のデバイスID。空にすると iCal 連携に戻る。Client ID・Secret は Cloudflare のシークレットに登録
+    "REMOTELOCK_DEVICE_ID": "f6ccd6c7-f304-4dcf-bffe-142a8106deea",
     "SITE_ORIGIN": "https://koma-house.com"
   }
 }
