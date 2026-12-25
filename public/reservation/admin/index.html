@@ -116,7 +116,12 @@
   <h2>AirHost に登録するカレンダーURL</h2>
   <p><code id="ical-url"></code></p>
 
-  <h2>RemoteLOCK に登録するカレンダーURL</h2>
+  <h2>RemoteLOCK（玄関の鍵）の連携</h2>
+  <p id="lock-mode"></p>
+  <p><button id="btn-lock-devices" type="button" class="sub" hidden>RemoteLOCK に登録されている錠の一覧を見る</button></p>
+  <div id="lock-devices"></div>
+
+  <h2>RemoteLOCK に登録するカレンダーURL<span id="lock-ical-note" class="muted"></span></h2>
   <p class="muted">RemoteLOCK クラウドの「システム連携」→「iCalに接続する」で登録します。確定し、利用者名簿の入力（事前チェックイン）が完了した予約ごとに、<span id="lock-window">当日 9:30〜22:30</span>だけ使える暗証番号が発行され、予約者にメールで届きます。このURLには予約者のお名前とメールアドレスが含まれるため、RemoteLOCK 以外には渡さないでください。</p>
   <p><code id="lock-url" style="word-break:break-all"></code></p>
 </div>
@@ -135,6 +140,18 @@
     opt.headers = { authorization: "Bearer " + token, "content-type": "application/json" };
     return fetch(API + path, opt).then(function (r) { return r.json().then(function (d) { d.httpStatus = r.status; return d; }); });
   }
+
+  var lockMode = "ical", lockDevice = "";
+  // RemoteLOCK に登録されている錠の一覧（玄関の錠のIDを確かめるため）
+  $("btn-lock-devices").addEventListener("click", function () {
+    $("lock-devices").textContent = "読み込み中…";
+    call("/lock/devices").then(function (d) {
+      if (!d.ok) { $("lock-devices").textContent = d.message || "一覧を読み込めませんでした。"; return; }
+      $("lock-devices").innerHTML = "<table><thead><tr><th>名前</th><th>設置場所</th><th>機種</th><th>デバイスID</th><th></th></tr></thead><tbody>" +
+        d.devices.map(function (x) { return "<tr><td>" + esc(x.name) + "</td><td>" + esc(x.location) + "</td><td>" + esc(x.model) + "</td><td><code>" + esc(x.id) + "</code></td><td>" + (x.id === lockDevice ? "<span class='ok'>玄関の錠として使用中</span>" : "") + "</td></tr>"; }).join("") +
+        "</tbody></table>" + (d.devices.length ? "" : "<p class='muted'>錠が見つかりませんでした。</p>");
+    });
+  });
 
   function load(keep) {
     if (keep !== true) $("msg").textContent = "";
@@ -177,6 +194,15 @@
             return head + "<td>" + (e.channel === "不明" ? "<span class='muted'>不明</span>" : esc(e.channel)) + "</td><td>" + esc(e.name) + "</td><td class='num'>" + (e.guests == null ? "" : e.guests + "名") + "</td><td class='small'>" + esc(e.code) + "</td></tr>";
           }).join("");
       if (d.lock) {
+        lockMode = d.lock.mode;
+        $("lock-mode").textContent = d.lock.mode === "api"
+          ? "API 連携で動いています。確定し、利用者名簿の入力（事前チェックイン）が完了した予約ごとに鍵を発行し、鍵のページのURLを「事前チェックイン完了メール」でお客様に案内します。RemoteLOCK からお客様へのメールは送られません。"
+          : d.lock.creds
+            ? "Client ID・Secret は登録済みです。玄関の錠を指定すると、API 連携に切り替わります（下のボタンで錠の一覧を確認できます）。それまでは iCal 連携のままです。"
+            : "iCal 連携で動いています（API 連携の Client ID・Secret は未登録）。";
+        $("btn-lock-devices").hidden = !d.lock.creds;
+        lockDevice = d.lock.deviceId || "";
+        $("lock-ical-note").textContent = d.lock.mode === "api" ? "（API 連携に切り替えたため、いまは使いません。RemoteLOCK 側の iCal 連携は外してください）" : "";
         $("lock-url").textContent = d.lock.feedUrl;
         var hm = function (m) { return Math.floor(m / 60) + ":" + ("0" + (m % 60)).slice(-2); };
         $("lock-window").textContent = "当日 " + hm(600 - d.lock.leadMin) + "〜" + hm(1320 + d.lock.trailMin) + "（アーリーチェックインの場合は、その開始の " + d.lock.leadMin + " 分前から）。宿泊は、チェックイン日の " + hm(((d.stay && d.stay.checkinHour) || 14) * 60 - d.lock.leadMin) + " からチェックアウト日の " + hm(((d.stay && d.stay.checkoutHour) || 11) * 60 + d.lock.trailMin) + " まで（アーリーチェックインの場合は、その開始の " + d.lock.leadMin + " 分前から）";
@@ -200,6 +226,7 @@
           "<div class='small'>予約完了: " + (b.confirm_mail_at ? "<span class='ok'>送信済み</span> " + when(b.confirm_mail_at) : "<span class='ng'>未送信</span>") + "</div>" +
           "<div class='small'>事前チェックイン: " + (b.roster_done_at ? "<span class='ok'>完了</span>（完了メール: " + (b.checkin_mail_at ? "送信済み " + when(b.checkin_mail_at) : "送信待ち") + "）" : "<span class='ng'>未完了</span>（暗証番号は未発行）") + "</div>" +
           (b.precheck_r1_at > 0 || b.precheck_r2_at > 0 || b.precheck_alert_at ? "<div class='small muted'>" + [b.precheck_r1_at > 0 ? "リマインド1回目 " + when(b.precheck_r1_at) : "", b.precheck_r2_at > 0 ? "リマインド2回目 " + when(b.precheck_r2_at) : "", b.precheck_alert_at ? "事務に通知 " + when(b.precheck_alert_at) : ""].filter(Boolean).join("／") + "</div>" : "") +
+          (lockMode === "api" && b.roster_done_at ? "<div class='small'>玄関の鍵: " + (b.key_off_at ? "無効にしました " + when(b.key_off_at) : b.key_url ? "<span class='ok'>発行済み</span> " + when(b.key_at) + " <a href='" + esc(b.key_url) + "' target='_blank' rel='noopener'>鍵のページ</a>" : "<span class='ng'>未発行</span>" + (b.key_error ? " <span class='ng'>" + esc(b.key_error) + "</span>" : "") + (confirmed ? " <button class='sub' data-key='" + esc(b.id) + "'>発行をやり直す</button>" : "")) + "</div>" : "") +
           "<div class='small'>前日案内: " + (b.remind_mail_at ? "<span class='ok'>送信済み</span> " + when(b.remind_mail_at) : "未送信") + "</div>" +
           (b.mail_error ? "<div class='small ng'>送信エラー（" + (b.mail_attempts || 0) + "回）: " + esc(b.mail_error) + "</div>" : "") +
           (confirmed ? "<div><button class='sub' data-resend='confirm' data-id='" + esc(b.id) + "'>予約完了を再送</button><button class='sub' data-resend='remind' data-id='" + esc(b.id) + "'>前日案内を送る</button>" + (b.roster_done_at ? "<button class='sub' data-resend='checkin' data-id='" + esc(b.id) + "'>完了メールを再送</button>" : "") + "</div>" : "");
@@ -293,6 +320,16 @@
             })
             .catch(function () { var sp = fig.querySelector("span"); if (sp) sp.textContent = "写真を読み込めませんでした。"; });
         });
+      });
+      return;
+    }
+    // 玄関の鍵の発行をやり直す
+    var kid = t.getAttribute("data-key");
+    if (kid) {
+      t.disabled = true;
+      call("/key", { method: "POST", body: JSON.stringify({ id: kid }) }).then(function (d) {
+        if (!d.ok) $("msg").textContent = d.message || "鍵を発行できませんでした。";
+        load();
       });
       return;
     }
