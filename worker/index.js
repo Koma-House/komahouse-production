@@ -15,7 +15,10 @@
 //   予約フォーム → fincode で決済 → 確定 → 予約完了メール（予約内容・規約・利用者名簿フォームのURL）
 //   → 利用日の前日 10:00 に前日メール（施設利用案内・入室方法）。送信に失敗したら10分おきに再送する。
 //
-// RemoteLOCK（玄関の暗証番号）は、RemoteLOCK クラウドの「iCal連携」でつなぐ。
+// RemoteLOCK（玄関の暗証番号）は、API 連携（REMOTELOCK_CLIENT_ID・REMOTELOCK_CLIENT_SECRET・REMOTELOCK_DEVICE_ID が
+//   そろっているとき）でつなぐ。名簿の入力が完了した予約ごとに RemoteLOCK に予約を作って鍵を発行し、
+//   鍵のページ（ユニバーサルアクセスキー）のURLを、自社の「事前チェックイン完了メール」で案内する。
+//   設定がそろっていない間は、これまでどおり RemoteLOCK クラウドの「iCal連携」でつなぐ:
 //   /dayuse/api/lock.ics?k=<鍵> を RemoteLOCK に登録すると、確定した予約ごとに
 //   その時間だけ使える暗証番号が発行され、予約者にメールで届く。
 //   登録するURL（鍵つき）は管理ページ /reservation/admin/ に表示される。
@@ -188,6 +191,11 @@ function config(env) {
   c.GOOGLE_PAY_MERCHANT_ID = String(env.GOOGLE_PAY_MERCHANT_ID || "").trim(); // Google の販売者ID（本番環境で必要）
   c.GOOGLE_PAY_LIVE = flag("GOOGLE_PAY_LIVE"); // Google の承認が下りたら 1 にする（本番環境で Google Pay を出す）
   c.APPLE_PAY_MERCHANT_ID = String(env.APPLE_PAY_MERCHANT_ID || "").trim(); // Apple Developer のマーチャントID
+  // RemoteLOCK API: OAuth アプリの Client ID・Secret（Cloudflare のシークレット）と、玄関の錠のデバイスID
+  c.RL_CLIENT_ID = String(env.REMOTELOCK_CLIENT_ID || "").trim();
+  c.RL_CLIENT_SECRET = String(env.REMOTELOCK_CLIENT_SECRET || "").trim();
+  c.RL_DEVICE_ID = String(env.REMOTELOCK_DEVICE_ID || "").trim();
+  c.RL_API = String(env.REMOTELOCK_API_BASE || "https://api.remotelock-pf.jp").replace(/\/+$/, "");
   c.VA_BANK_NAME = String(env.VA_BANK_NAME || "").trim(); // 銀行振込の振込先の銀行名（fincode の応答に含まれないため、分かっている場合だけ案内に出す）
   c.GOODS_OPEN = flag("GOODS_OPEN");
   c.DAYUSE_OPEN = flag("DAYUSE_OPEN");
@@ -467,6 +475,12 @@ export class BookingStore extends DurableObject {
       ["precheck_r2_at", "INTEGER"], // 同2回目（2日前）
       ["precheck_alert_at", "INTEGER"], // 前日になっても済んでいないことを事務に知らせた日時
       ["checkin_mail_at", "INTEGER"], // 事前チェックイン完了メールを送った日時
+      ["key_url", "TEXT"], // RemoteLOCK が発行した鍵のページ（ユニバーサルアクセスキー）のURL
+      ["key_ref", "TEXT"], // RemoteLOCK 側の予約ID（取り消しに使う）
+      ["key_at", "INTEGER"], // 鍵を発行した日時
+      ["key_off_at", "INTEGER"], // 鍵を無効にした日時（予約の取り消し）
+      ["key_attempts", "INTEGER NOT NULL DEFAULT 0"],
+      ["key_error", "TEXT"],
       ["pay_info", "TEXT"], // 銀行振込の振込先（支店・口座番号・名義・期限）。入金待ちになったときに入る
       ["transfer_mail_at", "INTEGER"], // 振込先の案内メールを送った日時
       ["expired_mail_at", "INTEGER"], // 振込期限切れのお知らせメールを送った日時
@@ -850,6 +864,103 @@ export class BookingStore extends DurableObject {
       }
     }
     return { state: unknown ? "unknown" : "unpaid", processing, late, gone, mismatch };
+  }
+
+  // ------------------------------------------------------------ RemoteLOCK API（玄関の鍵）
+  lockCreds() { return Boolean(this.cfg.RL_CLIENT_ID && this.cfg.RL_CLIENT_SECRET); }
+  // API 連携が有効か（有効でない間は iCal連携のまま）
+  lockApi() { return this.lockCreds() && Boolean(this.cfg.RL_DEVICE_ID); }
+  // アクセストークン（Client Credentials。約2時間有効。保存はせず、動いている間だけ覚えておく）
+  async rlToken(fresh = false) {
+    if (!fresh && this.rlTok && this.rlTok.exp > Date.now() + 60000) return this.rlTok.token;
+    const c = this.cfg;
+    const res = await fetch(`${c.RL_API}/oauth/token`, {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({ client_id: c.RL_CLIENT_ID, client_secret: c.RL_CLIENT_SECRET, grant_type: "client_credentials" }).toString(),
+    });
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* JSON でない応答 */ }
+    if (!res.ok || !data || !data.access_token) throw new Error(`RemoteLOCK の認証に失敗しました（${res.status}${data && data.error ? ` ${data.error}` : ""}）`);
+    this.rlTok = { token: data.access_token, exp: Date.now() + (Number(data.expires_in) || 7200) * 1000 };
+    return this.rlTok.token;
+  }
+  async rl(method, path, body) {
+    for (let i = 0; ; i++) {
+      const token = await this.rlToken(i > 0);
+      const res = await fetch(`${this.cfg.RL_API}${path}`, {
+        method, headers: { authorization: `Bearer ${token}`, accept: "application/vnd.lockstate+json; version=1", ...(body ? { "content-type": "application/json" } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (res.status === 401 && i === 0) continue; // トークンが切れていたら取り直して1回だけやり直す
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* 本文なし */ }
+      return { ok: res.ok, status: res.status, data };
+    }
+  }
+  // 鍵が使える時間（日本時間）。日帰り: 利用開始の30分前〜終了の30分後。宿泊: チェックインの30分前〜チェックアウトの30分後。アーリーチェックインはその分早める
+  lockWindow(b) {
+    const c = this.cfg, stay = b.kind === "stay";
+    const startMin = ((stay ? c.STAY_CHECKIN_HOUR : c.START_HOUR) - (b.early_hours || 0)) * 60 - c.LOCK_LEAD_MIN;
+    const endMin = (stay ? c.STAY_CHECKOUT_HOUR : c.END_HOUR) * 60 + c.LOCK_TRAIL_MIN;
+    const local = (ymd, minutes) => new Date(toUtcMs(ymd) + minutes * 60000).toISOString().slice(0, 19);
+    return { start: local(b.date, startMin), end: local(stay ? addDays(b.date, b.nights) : b.date, endMin), endMs: toUtcMs(stay ? addDays(b.date, b.nights) : b.date) - JST + endMin * 60000 };
+  }
+  // 予約の鍵を発行する（RemoteLOCK に予約を作る）。お客様への案内は、返ってきた鍵のページのURLで行う
+  async issueKey(b) {
+    const w = this.lockWindow(b);
+    let r = await this.rl("POST", "/bookings", { type: "booking", id: b.id, attributes: { name: b.name, device_id: this.cfg.RL_DEVICE_ID, starts_at: w.start, ends_at: w.end, validation: false } });
+    // 前回の応答を受け取れなかった場合など、同じ予約番号がすでにあるときは、発行済みのものを読む
+    if (!r.ok && (r.status === 409 || r.status === 422)) {
+      const g = await this.rl("GET", `/bookings/${encodeURIComponent(b.id)}`);
+      const ga = g.ok && g.data && g.data.data && g.data.data.attributes;
+      if (ga && ga.status !== "deactivated" && ga.universal_access_key_url) r = g;
+    }
+    const a = r.ok && r.data && r.data.data && r.data.data.attributes;
+    if (!a || !a.universal_access_key_url) throw new Error(`RemoteLOCK ${r.status} ${JSON.stringify(r.data || "").slice(0, 200)}`);
+    this.sql.exec("UPDATE bookings SET key_url=?, key_ref=?, key_at=?, key_off_at=NULL, key_attempts=0, key_error=NULL WHERE id=?", String(a.universal_access_key_url), String(r.data.data.id || b.id), Date.now(), b.id);
+  }
+  // 鍵の発行と取り消しをまとめて行う。失敗が残っていれば true（あとでやり直す）
+  async syncKeys() {
+    if (!this.lockApi()) return false;
+    const MAX = 8;
+    let failed = false;
+    // 発行: 確定し、名簿の入力（事前チェックイン）が完了していて、まだ終わっていない予約
+    for (const b of this.sql.exec("SELECT * FROM bookings WHERE status='confirmed' AND roster_done_at IS NOT NULL AND key_url IS NULL AND key_attempts < ? AND date >= ? ORDER BY date LIMIT 10", MAX, addDays(todayJst(), -31)).toArray()) {
+      if (this.lockWindow(b).endMs < Date.now()) continue;
+      try {
+        await this.issueKey(b);
+      } catch (err) {
+        failed = true;
+        const attempts = (b.key_attempts || 0) + 1;
+        console.error("key issue failed", b.id, attempts, err);
+        this.sql.exec("UPDATE bookings SET key_attempts=?, key_error=? WHERE id=?", attempts, String(err && err.message ? err.message : err).slice(0, 300), b.id);
+        if (attempts === 3 || attempts === MAX) await this.notify(`【要対応】${this.kindJa(b)}予約 ${b.id}（${b.date}・${b.name} 様）の玄関の鍵を発行できていません${attempts === MAX ? "（自動のやり直しを止めました）" : "（自動でやり直しています）"}。RemoteLOCK の管理画面と、管理ページの「鍵」の表示をご確認ください。`);
+      }
+    }
+    // 取り消し: 確定でなくなった予約の鍵を無効にする
+    for (const b of this.sql.exec("SELECT * FROM bookings WHERE key_ref IS NOT NULL AND key_off_at IS NULL AND status != 'confirmed' AND key_attempts < ? LIMIT 10", MAX).toArray()) {
+      try {
+        const r = await this.rl("PUT", `/bookings/${encodeURIComponent(b.key_ref)}/deactivate`);
+        if (!r.ok && r.status !== 404) throw new Error(`RemoteLOCK ${r.status} ${JSON.stringify(r.data || "").slice(0, 200)}`);
+        this.sql.exec("UPDATE bookings SET key_off_at=?, key_attempts=0, key_error=NULL WHERE id=?", Date.now(), b.id);
+      } catch (err) {
+        failed = true;
+        const attempts = (b.key_attempts || 0) + 1;
+        console.error("key revoke failed", b.id, attempts, err);
+        this.sql.exec("UPDATE bookings SET key_attempts=?, key_error=? WHERE id=?", attempts, String(err && err.message ? err.message : err).slice(0, 300), b.id);
+        if (attempts === 3 || attempts === MAX) await this.notify(`【要対応】取り消した${this.kindJa(b)}予約 ${b.id}（${b.date}・${b.name} 様）の玄関の鍵を無効にできていません。RemoteLOCK の管理画面で、この予約の鍵を無効にしてください。`);
+      }
+    }
+    return failed;
+  }
+  // 管理ページ用: アカウントに登録されている錠の一覧（玄関の錠のIDを選ぶため）
+  async lockDevices() {
+    const r = await this.rl("GET", "/devices?per_page=50");
+    if (!r.ok || !r.data || !Array.isArray(r.data.data)) throw new Error(`RemoteLOCK ${r.status}`);
+    return r.data.data.map((d) => ({ id: d.id, type: d.type, name: (d.attributes || {}).name || "", model: (d.attributes || {}).model_number || "", location: (d.attributes || {}).location_name || "" }));
+  }
+  lockStatus() {
+    return { mode: this.lockApi() ? "api" : "ical", creds: this.lockCreds(), deviceId: this.cfg.RL_DEVICE_ID };
   }
 
   // ------------------------------------------------------------ 銀行振込（バーチャル口座）
@@ -1416,6 +1527,16 @@ export class BookingStore extends DurableObject {
     if (!b.roster_done_at) return [
       `暗証番号は、${this.whoNoun(b)}全員の情報入力（事前チェックイン）が完了した時点でお送りします。`, "",
     ];
+    const valid = b.kind === "stay" ? "※ 暗証番号は、チェックインからチェックアウトまで有効です。解錠後、30分ほどで自動的に施錠されます。" : "※ 暗証番号はご利用日のみ有効です。解錠後、30分ほどで自動的に施錠されます。";
+    if (this.lockApi()) return b.key_url ? [
+      "玄関の暗証番号は、下記のページでご確認いただけます。",
+      b.key_url,
+      `ページを開けない場合は、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
+      valid, "",
+    ] : [
+      "玄関の暗証番号は、準備ができ次第、メールでお送りします。",
+      `${this.dayNoun(b)}の前日になっても届かない場合は、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`, "",
+    ];
     return [
       "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りしています。",
       `届いていない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
@@ -1471,8 +1592,14 @@ export class BookingStore extends DurableObject {
       `${b.name} 様`, "",
       `${this.whoNoun(b)}全員の情報をご入力いただき、ありがとうございます。事前チェックインが完了しました。`, "",
       "■ 玄関の暗証番号",
-      "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りします。届くまでに、しばらく時間がかかる場合があります。",
-      `${this.dayNoun(b)}の前日になっても届かない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
+      ...(this.lockApi() && b.key_url ? [
+        "下記のページを開くと、玄関の暗証番号をご確認いただけます。",
+        b.key_url,
+        `ページを開けない場合は、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
+      ] : [
+        "暗証番号は、スマートロック（RemoteLOCK）から別のメールでお送りします。届くまでに、しばらく時間がかかる場合があります。",
+        `${this.dayNoun(b)}の前日になっても届かない場合は、迷惑メールフォルダをご確認のうえ、${c.CONTACT_EMAIL} または公式LINE（${c.CONTACT_LINE}）までご連絡ください。`,
+      ]),
       stay ? "※ 暗証番号は、チェックインからチェックアウトまで有効です。" : "※ 暗証番号はご利用日のみ有効です。", "",
       "■ ご予約内容",
       ...this.summaryLines(b), "",
@@ -1593,9 +1720,13 @@ export class BookingStore extends DurableObject {
         }
       }
     }
-    // 事前チェックイン完了メール（名簿の入力が完了した予約に、1回だけ）
+    // 玄関の鍵（RemoteLOCK API）: 名簿の入力が完了した予約の鍵を発行し、取り消した予約の鍵を無効にする
+    try {
+      if (await this.syncKeys()) failed = true;
+    } catch (err) { failed = true; console.error("key sync failed", err && err.stack ? err.stack : err); }
+    // 事前チェックイン完了メール（名簿の入力が完了した予約に、1回だけ）。API 連携のときは、鍵を発行できてから送る（メールに鍵のページのURLを入れるため）
     if (this.mailReady()) {
-      for (const row of this.sql.exec("SELECT * FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND mail_attempts < ? AND confirm_mail_at IS NOT NULL AND roster_done_at IS NOT NULL AND checkin_mail_at IS NULL ORDER BY date LIMIT 20", today, MAX_ATTEMPTS).toArray()) {
+      for (const row of this.sql.exec(`SELECT * FROM bookings WHERE status='confirmed' AND email IS NOT NULL AND email != '' AND date >= ? AND mail_attempts < ? AND confirm_mail_at IS NOT NULL AND roster_done_at IS NOT NULL AND checkin_mail_at IS NULL ${this.lockApi() ? "AND key_url IS NOT NULL" : ""} ORDER BY date LIMIT 20`, today, MAX_ATTEMPTS).toArray()) {
         try {
           await this.sendMail(this.checkinMail(row));
           this.sql.exec("UPDATE bookings SET checkin_mail_at=?, mail_attempts=0, mail_error=NULL WHERE id=?", Date.now(), row.id);
@@ -2275,8 +2406,9 @@ export class BookingStore extends DurableObject {
     const param = (v) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f"]+/g, " ").trim();
     const at = (ymd, minutes) => stamp(toUtcMs(ymd) - JST + minutes * 60000); // 日本時間の「日付＋分」をUTC表記に
     const out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KOMA HOUSE//Day Use Lock//JA", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:KOMA HOUSE 自社サイト予約（暗証番号）", "X-WR-TIMEZONE:Asia/Tokyo"];
+    const off = this.lockApi();
     for (const r of rows) {
-      const canceled = r.status === "canceled";
+      const canceled = r.status === "canceled" || off;
       // 日帰り: 利用開始の30分前〜終了の30分後。宿泊: チェックインの30分前〜チェックアウトの30分後。アーリーチェックインはその分早める。
       const stay = r.kind === "stay";
       const startMin = ((stay ? c.STAY_CHECKIN_HOUR : c.START_HOUR) - (r.early_hours || 0)) * 60 - c.LOCK_LEAD_MIN;
@@ -2604,12 +2736,17 @@ export class BookingStore extends DurableObject {
       }
       return json({ ok: false, error: "not_found" }, 404);
     }
+    if (path === "/admin/lock/devices" && request.method === "GET") {
+      if (!this.lockCreds()) return json({ ok: false, error: "not_ready", message: "RemoteLOCK の Client ID・Secret が登録されていません。" }, 409);
+      try { return json({ ok: true, devices: await this.lockDevices(), deviceId: this.cfg.RL_DEVICE_ID }); }
+      catch (err) { return json({ ok: false, error: "lock_error", message: String(err && err.message ? err.message : err).slice(0, 200) }, 502); }
+    }
     if (path === "/admin/bookings" && request.method === "GET") {
       await this.ensureShopId();
       await this.sweep(true);
       try { await this.vaWatch(true); } catch (err) { console.error("transfer watch failed", err); }
       await this.ensureMailScheduled();
-      const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,pet_done_at,pet_mode,precheck_r1_at,precheck_r2_at,precheck_alert_at,checkin_mail_at,expires_at,(pay_type='Virtualaccount' AND pay_info IS NOT NULL) AS transfer,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count,(SELECT COUNT(*) FROM pet_files f WHERE f.booking_id=bookings.id) AS pet_files FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict','paid_late') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
+      const rows = this.sql.exec("SELECT id,date,kind,nights,status,early_hours,guests,name,email,phone,address,pets_small,pets_large,note,amount,pay_type,created_at,confirmed_at,canceled_at,confirm_mail_at,remind_mail_at,mail_attempts,mail_error,roster_done_at,pet_done_at,pet_mode,precheck_r1_at,precheck_r2_at,precheck_alert_at,checkin_mail_at,key_url,key_at,key_off_at,key_error,expires_at,(pay_type='Virtualaccount' AND pay_info IS NOT NULL) AS transfer,(SELECT COUNT(*) FROM guests g WHERE g.booking_id=bookings.id) AS roster_count,(SELECT COUNT(*) FROM pet_files f WHERE f.booking_id=bookings.id) AS pet_files FROM bookings WHERE status IN ('confirmed','pending','canceled','paid_conflict','paid_late') ORDER BY date DESC, created_at DESC LIMIT 300").toArray();
       let airhost = null, airhostList = null;
       try {
         if (this.env.AIRHOST_ICAL_URL) {
@@ -2618,7 +2755,7 @@ export class BookingStore extends DurableObject {
           airhost = events.filter((e) => e.end >= todayJst()).length;
         }
       } catch (_) { airhost = "error"; }
-      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, keyEnv: this.cfg.KEY_ENV, payTypes: this.payLabels(this.cfg.PAY_TYPES), publish: this.publishStatus(), googlePay: this.googlePayStatus(), applePay: this.applePayStatus(), airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
+      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, keyEnv: this.cfg.KEY_ENV, payTypes: this.payLabels(this.cfg.PAY_TYPES), publish: this.publishStatus(), googlePay: this.googlePayStatus(), applePay: this.applePayStatus(), airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { ...this.lockStatus(), feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
     }
     if (path === "/admin/roster" && request.method === "GET") {
       const b = this.get(new URL(request.url).searchParams.get("id") || "");
@@ -2656,6 +2793,7 @@ export class BookingStore extends DurableObject {
         // 銀行振込の入金待ちなら、振込先も取り消す（取り消したあとに振り込まれないように）
         if (b.status === "pending" && b.pay_info) await this.cancelTransfer(b);
         this.sql.exec("UPDATE bookings SET status='canceled', canceled_at=? WHERE id=?", Date.now(), b.id);
+        if (b.key_ref && !b.key_off_at) await this.kick(); // 玄関の鍵を無効にする
         return json({ ok: true });
       }
       if (path === "/admin/delete") {
@@ -2663,15 +2801,36 @@ export class BookingStore extends DurableObject {
         const b = this.get(String(body.id || ""));
         if (!b) return json({ ok: false, error: "not_found" }, 404);
         if (b.status !== "canceled") return json({ ok: false, error: "not_canceled", message: "キャンセル済みの予約だけ削除できます。" }, 409);
+        // 玄関の鍵がまだ有効なら、先に無効にする（記録を消したあとに鍵だけ残らないように）
+        if (b.key_ref && !b.key_off_at) {
+          try { await this.syncKeys(); } catch (err) { console.error("key sync failed", err); }
+          if (!this.get(b.id).key_off_at) return json({ ok: false, error: "key_active", message: "玄関の鍵をまだ無効にできていないため、削除できません。少し待ってからもう一度お試しください。" }, 409);
+        }
         this.deleteBooking(b.id);
         return json({ ok: true, deleted: 1 });
       }
       if (path === "/admin/delete-canceled") {
         // テストで作った予約の片付け用。本番環境では、1件ずつしか消せない
         if (this.cfg.FINCODE_ENV !== "test") return json({ ok: false, error: "live", message: "まとめての削除は、テスト環境のときだけ使えます。" }, 409);
-        const ids = this.sql.exec("SELECT id FROM bookings WHERE status='canceled'").toArray().map((r) => r.id);
+        try { await this.syncKeys(); } catch (err) { console.error("key sync failed", err); }
+        // 玄関の鍵がまだ有効な予約は残す
+        const ids = this.sql.exec("SELECT id FROM bookings WHERE status='canceled' AND (key_ref IS NULL OR key_off_at IS NOT NULL)").toArray().map((r) => r.id);
         ids.forEach((id) => this.deleteBooking(id));
         return json({ ok: true, deleted: ids.length });
+      }
+      if (path === "/admin/key") {
+        // 鍵の発行をやり直す（自動のやり直しが止まったあとなど）
+        const b = this.get(String(body.id || ""));
+        if (!b || b.status !== "confirmed") return json({ ok: false, error: "not_found", message: "確定済みの予約ではありません。" }, 404);
+        if (!this.lockApi()) return json({ ok: false, error: "not_ready", message: "RemoteLOCK の API 連携が有効になっていません。" }, 409);
+        if (!b.roster_done_at) return json({ ok: false, error: "not_done", message: "名簿の入力が完了していないため、鍵を発行できません。" }, 409);
+        if (b.key_url) return json({ ok: true, keyUrl: b.key_url });
+        try { await this.issueKey(b); } catch (err) {
+          this.sql.exec("UPDATE bookings SET key_error=? WHERE id=?", String(err && err.message ? err.message : err).slice(0, 300), b.id);
+          return json({ ok: false, error: "lock_error", message: "鍵を発行できませんでした。RemoteLOCK の管理画面をご確認ください。" }, 502);
+        }
+        await this.kick(); // 事前チェックイン完了メールを送る
+        return json({ ok: true, keyUrl: this.get(b.id).key_url });
       }
       if (path === "/admin/resend") {
         const b = this.get(String(body.id || ""));
