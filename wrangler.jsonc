@@ -29,7 +29,8 @@
     "APPLE_PAY_MERCHANT_ID": "merchant.com.koma-house",
     // Google Pay: Google Pay & Wallet Console の販売者ID。本番環境では、Google に koma-house.com の承認を受けてから GOOGLE_PAY_LIVE を "1" にする
     "GOOGLE_PAY_MERCHANT_ID": "BCR2DN6D6DBOFTR4",
-    "GOOGLE_PAY_LIVE": "0",
+    // 2026-12-26 に koma-house.com の承認済み（fincode のキーが本番用になると、本番の Google Pay が有効になる）
+    "GOOGLE_PAY_LIVE": "1",
     // 一般に受け付けるものを "1" にする（本番環境のときに有効）。"0" の間は、管理ページに出る確認用URLからだけ予約・注文できる
     "DAYUSE_OPEN": "0",
     "STAY_OPEN": "0",
