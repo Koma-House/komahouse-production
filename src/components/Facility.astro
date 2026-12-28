@@ -1,4 +1,5 @@
 ---
+import { Image } from "astro:assets"
 import { zeroPad } from "../utils/calc"
 import type { FacilityType } from "../libs/microCMS"
 import { microcmsImage } from "../utils/microcmsImage"
@@ -8,6 +9,15 @@ interface Props {
 }
 
 const { data } = Astro.props
+
+// 写真はビルド時に microCMS から1回だけ取り込み、軽くしたものを自社サイトから配信する。
+// （閲覧のたびに microCMS から配信すると、無料プランの月間データ転送量を使い切るため）
+const SOURCE_W = 2560
+const photos = data.map(({ bg }) => {
+    const width = Math.min(bg.width ?? SOURCE_W, SOURCE_W)
+    const height = Math.round((width * (bg.height ?? 2)) / (bg.width ?? 3))
+    return { src: microcmsImage(bg.url, { width, quality: 90 }), width, height, alt: bg.alt ?? "" }
+})
 ---
 
 
@@ -15,8 +25,8 @@ const { data } = Astro.props
     <div class="facilityList">
         <div class="facilityList_sticky">
             <div class="facilityList_sticky_imgs">
-                {data.map((item) => (
-                    <img class="facilityList_sticky_img" src={microcmsImage(item.bg.url, {width: 2880, quality: 80})} src={item.bg.alt} width={item.bg.width}  height={item.bg.height}  />
+                {photos.map((photo) => (
+                    <Image class="facilityList_sticky_img" src={photo.src} alt={photo.alt} width={photo.width} height={photo.height} widths={[1280, 1920, 2560]} sizes="(max-width: 767px) 640px, 100vw" quality={75} loading="lazy" />
                 ))}
             </div>
             <div class="facilityList_sticky_wrapper">
