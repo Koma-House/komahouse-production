@@ -95,6 +95,17 @@
     </table>
   </div>
 
+  <div id="ib-box" class="hide">
+    <h2>インスタベース（時間貸し）の予約</h2>
+    <p class="muted" id="ib-note"></p>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>利用日</th><th>時間</th><th>カレンダー上の件名</th></tr></thead>
+        <tbody id="ib-rows"></tbody>
+      </table>
+    </div>
+  </div>
+
   <h2>グッズの注文</h2>
   <div class="status" id="goods-status"></div>
   <div class="tablewrap">
@@ -193,6 +204,17 @@
             if (e.type === "block") return head + "<td><strong>販売停止</strong><span class='muted'>（予約なし）</span></td><td></td><td></td><td></td></tr>";
             return head + "<td>" + (e.channel === "不明" ? "<span class='muted'>不明</span>" : esc(e.channel)) + "</td><td>" + esc(e.name) + "</td><td class='num'>" + (e.guests == null ? "" : e.guests + "名") + "</td><td class='small'>" + esc(e.code) + "</td></tr>";
           }).join("");
+      // インスタベース（時間貸し）の予約と、連携の状態
+      $("ib-box").classList.toggle("hide", !d.instabase);
+      if (d.instabase) {
+        var ib = d.instabase, ibt = ib.okAt ? new Date(ib.okAt + 9 * 3600000) : null;
+        var ihm = function (m) { return Math.floor(m / 60) + ":" + ("0" + (m % 60)).slice(-2); };
+        $("ib-note").innerHTML = (ib.error || !ib.ready ? "<span class='ng'>連携エラー: " + esc(ib.error || "設定が足りません") + "</span>　" : "<span class='ok'>連携中</span>　") +
+          (ibt ? "最後に成功: " + (ibt.getUTCMonth() + 1) + "/" + ibt.getUTCDate() + " " + ibt.getUTCHours() + ":" + ("0" + ibt.getUTCMinutes()).slice(-2) + "　" : "") +
+          "約10分ごとに空き状況を合わせています。チェックアウトの日は14時から、チェックインの日は12時まで、夜の宿泊が空いている日は利用日の" + ib.openDays + "日前から受け付けます。お客様の情報はインスタベースでご確認ください。";
+        $("ib-rows").innerHTML = !ib.uses.length ? "<tr><td colspan='3' class='muted'>今後の予約はありません。</td></tr>"
+          : ib.uses.map(function (u) { return "<tr><td>" + dj(u.date) + "</td><td class='num'>" + (u.from === 0 && u.to === 1440 ? "終日" : ihm(u.from) + "〜" + ihm(u.to)) + "</td><td>" + esc(u.title) + "</td></tr>"; }).join("");
+      }
       if (d.lock) {
         lockMode = d.lock.mode;
         $("lock-mode").textContent = d.lock.mode === "api"
