@@ -85,6 +85,12 @@ const DEFAULTS = {
   MAIL_RETRY_MIN: 10, // 自動メールの送信に失敗したとき、やり直すまでの分数
   LOCK_LEAD_MIN: 30, // 暗証番号は利用開始の30分前から有効（10:00開始なら 9:30）
   LOCK_TRAIL_MIN: 30, // 暗証番号は利用終了の30分後まで有効（22:00終了なら 22:30）
+  // インスタベース（時間貸し）
+  INSTABASE_OPEN_DAYS: 7, // 夜の宿泊が空いている日は、利用日の7日前から受け付ける（それまでは宿泊の販売を優先）
+  INSTABASE_READY_HOUR: 14, // チェックアウトの日や、前日に利用があった日は、清掃が終わる14時から
+  INSTABASE_MORNING_END_HOUR: 12, // チェックインの日は12時まで
+  INSTABASE_DAYS: 40, // 何日先まで受付不可の時間を書き込むか（インスタベースの予約可能期間 1か月より長くする）
+  INSTABASE_ALERT_HOURS: 3, // 連携がこの時間止まったら事務に知らせる
   STAY_WINDOW_DAYS: 180, // 宿泊は180日先のチェックインまで受付
   STAY_MIN_LEAD_DAYS: 1, // 宿泊は翌日以降のチェックインから受付（当日は受付終了）
   STAY_CHECKIN_HOUR: 14,
@@ -205,6 +211,8 @@ function config(env) {
   c.CONTACT_EMAIL = env.CONTACT_EMAIL || "info@koma-house.com"; // 予約関係の窓口
   c.CONTACT_LINE = env.CONTACT_LINE || "https://lin.ee/tYnh42z"; // 公式LINE（お問い合わせはメールまたは公式LINE）
   c.NOTIFY_EMAIL = env.NOTIFY_EMAIL === undefined ? c.CONTACT_EMAIL : env.NOTIFY_EMAIL; // 自動メールの控え（BCC）。空にすると送らない
+  c.INSTABASE_SYNC = flag("INSTABASE_SYNC"); // インスタベースとの連携（Google カレンダー経由）
+  c.INSTABASE_CALENDAR = env.INSTABASE_CALENDAR || "インスタベース連携"; // info@ の Google カレンダーの名前
   c.STAFF_EMAIL = env.STAFF_EMAIL || c.CONTACT_EMAIL; // 事務への連絡（ペット書類の提出・未提出など）の宛先
   return c;
 }
@@ -363,6 +371,49 @@ export const stoppedRanges = (blocks, taken, today) => {
 // → 宿泊 [start, end) が start <= D <= end のとき、D の日帰りは不可。
 export const stayBlocksDay = (ev, ymd) => ev.start <= ymd && ymd <= ev.end;
 
+// ---------------------------------------------------------------- インスタベース（時間貸し）
+// 時刻は、その日の0時からの分。use = { date, from, to }（1日ごと）
+// 利用と清掃の都合で、その日の前夜・当夜の宿泊を止める必要があるか
+//   前夜: 清掃が終わる時刻（14時）より前に始まるとき。当夜: 午前の部（12時まで）より後まで使うとき
+export const useStopsPrevNight = (u, r) => u.from < r.readyMin;
+export const useStopsNight = (u, r) => u.to > r.morningEndMin;
+// 開始・終了（ミリ秒）を、日本時間の1日ごとの利用に分ける
+export const splitUses = (startMs, endMs) => {
+  const out = [];
+  for (let d = todayJst(startMs); ; d = addDays(d, 1)) {
+    const zero = toUtcMs(d) - JST;
+    if (zero >= endMs) break;
+    out.push({ date: d, from: Math.max(0, Math.round((startMs - zero) / 60000)), to: Math.min(1440, Math.round((endMs - zero) / 60000)) });
+    if (out.length > 60) break;
+  }
+  return out;
+};
+// インスタベースで受け付けない時間を、日ごとに返す。{ date, from, to } の並び（同じ日に2つあることもある）
+//   nightTaken(ymd): その夜に宿泊・販売停止が入っているか／earlyIn(ymd): その日に14時より早いチェックインがあるか
+//   dayUse(ymd): 自社サイトの日帰り・手動ブロックがあるか／uses: インスタベースの予約
+//   r = { days: 何日先まで作るか, openDays: 夜が空いている日を何日前から受けるか, readyMin, morningEndMin }
+export const instabaseClosed = ({ today, nightTaken, earlyIn, dayUse, uses, r }) => {
+  const byDay = new Map();
+  for (const u of uses) byDay.set(u.date, [...(byDay.get(u.date) || []), u]);
+  const at = (d) => byDay.get(d) || [];
+  const out = [];
+  for (let i = 0; i <= r.days; i++) {
+    const d = addDays(today, i), prevDay = addDays(d, -1), nextDay = addDays(d, 1);
+    const prev = nightTaken(prevDay), cur = nightTaken(d);
+    // 終日: 連泊の途中・入れ替わりの日、日帰りやインスタベースの予約がある日（1日1組）、早いチェックインの日、夜が空いていてまだ受付前の日
+    let all = (prev && cur) || dayUse(d) || at(d).length > 0 || (cur && earlyIn(d)) || (!cur && i > r.openDays);
+    // 午前（清掃が終わる14時まで）: チェックアウトの日、前日の夕方以降に利用があった日
+    const morning = prev || dayUse(prevDay) || at(prevDay).some((u) => useStopsNight(u, r));
+    // 午後（12時から）: チェックインの日、翌日の朝から利用がある日（前日のうちに清掃するため）
+    const evening = cur || dayUse(nextDay) || at(nextDay).some((u) => useStopsPrevNight(u, r));
+    if (morning && evening) all = true;
+    if (all) out.push({ date: d, from: 0, to: 1440 });
+    else if (morning) out.push({ date: d, from: 0, to: r.readyMin });
+    else if (evening) out.push({ date: d, from: r.morningEndMin, to: 1440 });
+  }
+  return out;
+};
+
 // ---------------------------------------------------------------- ユーティリティ
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -507,6 +558,8 @@ export class BookingStore extends DurableObject {
       try { this.sql.exec(`ALTER TABLE orders ADD COLUMN ${name} ${def}`); } catch (_) { /* すでにある */ }
     }
     // 利用者名簿（予約ごとに、利用者全員の氏名・住所・電話番号）
+    // インスタベース（時間貸し）の予約。Google カレンダーから読み取ったもの
+    this.sql.exec("CREATE TABLE IF NOT EXISTS instabase (uid TEXT PRIMARY KEY, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, title TEXT, seen_at INTEGER NOT NULL)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS guests (
       booking_id TEXT NOT NULL, idx INTEGER NOT NULL,
       name TEXT NOT NULL, address TEXT NOT NULL, phone TEXT NOT NULL,
@@ -652,6 +705,7 @@ export class BookingStore extends DurableObject {
       if (path === "/cancel") return await this.handleCancel(url);
       if (path === "/booking" && request.method === "GET") return await this.handleBooking(url);
       if (path === "/calendar.ics" && request.method === "GET") return this.handleIcal();
+      if (path === "/_instabase") return json(await this.syncInstabase()); // 定期実行（外からは呼べない）
       if (path === "/lock.ics" && request.method === "GET") return this.handleLockIcal(url);
       if (path === "/roster") return await this.handleRoster(url, request);
       if (path === "/pets" && request.method === "POST") return await this.handlePets(url, request);
@@ -1853,6 +1907,131 @@ export class BookingStore extends DurableObject {
     if (n + m + p > 0) await this.kick();
   }
 
+  // ------------------------------------------------------------ インスタベース（時間貸し）との連携
+  // Google カレンダー「インスタベース連携」を間に置く。受け付けない時間をこのカレンダーに書き、インスタベースが書いた予約を読み取る。
+  // 読み書きは、メール送信と同じ Google Apps Script（tools/mail-relay.gs）に頼む。
+  instabaseOn() { return this.cfg.INSTABASE_SYNC && this.mailReady() && Boolean(this.env.AIRHOST_ICAL_URL); }
+  instabaseRules() {
+    const c = this.cfg;
+    return { days: c.INSTABASE_DAYS, openDays: c.INSTABASE_OPEN_DAYS, readyMin: c.INSTABASE_READY_HOUR * 60, morningEndMin: c.INSTABASE_MORNING_END_HOUR * 60 };
+  }
+  instabaseRows() {
+    if (!this.instabaseOn()) return [];
+    return this.sql.exec("SELECT uid,start_ms,end_ms,title FROM instabase WHERE end_ms > ? ORDER BY start_ms", Date.now() - 10 * 86400000).toArray();
+  }
+  instabaseUses() { return this.instabaseRows().flatMap((r) => splitUses(r.start_ms, r.end_ms).map((u) => ({ ...u, uid: r.uid }))); }
+  // 時間貸しの利用のために宿泊を止める夜
+  instabaseNights(uses = this.instabaseUses()) {
+    const r = this.instabaseRules(), set = new Set();
+    for (const u of uses) {
+      if (useStopsNight(u, r)) set.add(u.date);
+      if (useStopsPrevNight(u, r)) set.add(addDays(u.date, -1));
+    }
+    return set;
+  }
+
+  syncInstabase() {
+    if (!this.instabaseOn()) return Promise.resolve({ ok: false, error: "off" });
+    if (!this.ibRunning) this.ibRunning = this.runInstabase().finally(() => { this.ibRunning = null; });
+    return this.ibRunning;
+  }
+  async runInstabase() {
+    const now = Date.now();
+    try {
+      let events = null;
+      try { events = await this.airhostEvents({ maxAgeMs: 4 * 60000 }); } catch (err) { console.error("instabase: airhost failed", err); }
+      let changed = await this.instabaseExchange(events);
+      // 新しい予約・取り消しを読み取ったら、受け付けない時間を作り直してもう一度書く
+      if (changed && events) changed = await this.instabaseExchange(events);
+      if (!events) throw new Error("AirHost のカレンダーを取得できません");
+      this.metaSet("ib_ok_at", Date.now()); this.metaSet("ib_error", "");
+      await this.instabaseConflicts(events);
+      return { ok: true };
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err).slice(0, 200);
+      console.error("instabase sync failed", msg);
+      this.metaSet("ib_error", msg);
+      if (!this.metaGet("ib_ok_at")) this.metaSet("ib_ok_at", now); // 一度も成功していないときは、ここから数える
+      const last = Number(this.metaGet("ib_ok_at")), told = Number(this.metaGet("ib_alert_at") || 0);
+      if (now - last > this.cfg.INSTABASE_ALERT_HOURS * 3600000 && now - told > 24 * 3600000) {
+        this.metaSet("ib_alert_at", now);
+        const text = `インスタベース（時間貸し）との空き状況の連携が、${this.cfg.INSTABASE_ALERT_HOURS}時間以上止まっています。\n直るまで、インスタベースの予約リクエストを承認する前に、AirHost の予約と重なっていないかをご確認ください。\n\nエラー: ${msg}`;
+        await this.notify(`【要確認】${text}`);
+        try { await this.staffMail("【要確認】インスタベースとの連携が止まっています", text); } catch (e) { console.error("instabase alert failed", e); }
+      }
+      return { ok: false, error: msg };
+    }
+  }
+  // カレンダーとのやり取り1回分。予約に変わりがあれば true を返す
+  async instabaseExchange(events) {
+    const c = this.cfg, today = todayJst(), ms = (d, min) => toUtcMs(d) - JST + min * 60000;
+    let closed = null;
+    if (events) {
+      const own = this.ownOccupancy();
+      const stays = [...events, ...own.stays], uses = this.instabaseUses();
+      const early = new Set(this.sql.exec(`SELECT date FROM bookings WHERE kind='stay' AND early_hours > 0 AND status IN ${ACTIVE}`).toArray().map((x) => x.date));
+      closed = instabaseClosed({
+        today, uses, r: this.instabaseRules(),
+        nightTaken: (d) => stays.some((e) => e.start <= d && d < e.end), earlyIn: (d) => early.has(d), dayUse: (d) => own.days.has(d),
+      }).map((x) => [ms(x.date, x.from), ms(x.date, x.to)]);
+    }
+    const from = ms(today, 0), to = ms(addDays(today, c.INSTABASE_DAYS + 30), 0);
+    const res = await fetch(this.env.MAIL_WEBHOOK_URL, {
+      method: "POST", redirect: "follow", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(90000),
+      body: JSON.stringify({ secret: this.env.MAIL_WEBHOOK_SECRET, action: "calendar", calendar: c.INSTABASE_CALENDAR, from, to, closed }),
+    });
+    const raw = await res.text();
+    let data = null;
+    try { data = JSON.parse(raw); } catch (_) { /* JSON 以外（エラーページなど） */ }
+    if (!res.ok || !data || data.ok !== true || !Array.isArray(data.events)) throw new Error(`calendar relay ${res.status}: ${(data && data.error) || raw.replace(/\s+/g, " ").slice(0, 120)}`);
+    const seen = new Map();
+    for (const e of data.events) {
+      // 終日の予定（1日単位のプラン）は日付で届く
+      const s = e.allDay ? ms(e.start, 0) : Number(e.start), t = e.allDay ? ms(e.end, 0) : Number(e.end);
+      if (Number.isFinite(s) && Number.isFinite(t) && t > s) seen.set(`${String(e.id).slice(0, 200)}|${s}`, { s, t, title: String(e.title || "").slice(0, 120) });
+    }
+    let changed = false;
+    this.ctx.storage.transactionSync(() => {
+      for (const r of this.sql.exec("SELECT uid,start_ms,end_ms FROM instabase WHERE end_ms > ?", from).toArray()) {
+        const e = seen.get(r.uid);
+        if (!e || e.t !== r.end_ms) { this.sql.exec("DELETE FROM instabase WHERE uid=?", r.uid); changed = true; }
+      }
+      for (const [uid, e] of seen) {
+        const had = this.sql.exec("SELECT uid FROM instabase WHERE uid=?", uid).toArray().length;
+        if (!had) changed = true;
+        this.sql.exec("INSERT INTO instabase (uid,start_ms,end_ms,title,seen_at) VALUES (?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET title=excluded.title", uid, e.s, e.t, e.title, Date.now());
+      }
+      this.sql.exec("DELETE FROM instabase WHERE end_ms < ?", Date.now() - 60 * 86400000);
+    });
+    return changed;
+  }
+  // 反映の時間差などで、宿泊・日帰りと重なってしまった予約を事務に知らせる（同じ組み合わせは1回だけ）
+  async instabaseConflicts(events) {
+    const today = todayJst(), r = this.instabaseRules();
+    const stays = [
+      ...events.map((e) => ({ ...e, info: airhostInfo(e) })).filter((e) => e.info.type === "reservation").map((e) => ({ start: e.start, end: e.end, label: `${e.info.channel === "不明" ? "AirHost" : e.info.channel}の宿泊 ${e.info.name}様（${e.start}〜${e.end}）`, key: e.info.code || e.start })),
+      ...this.sql.exec("SELECT id,date,nights,name FROM bookings WHERE kind='stay' AND status='confirmed' AND date >= ?", addDays(today, -10)).toArray().map((b) => ({ start: b.date, end: addDays(b.date, b.nights), label: `自社サイトの宿泊 ${b.name}様（${b.date}〜${addDays(b.date, b.nights)}）`, key: b.id })),
+    ];
+    const days = this.sql.exec("SELECT id,date,name FROM bookings WHERE kind!='stay' AND status='confirmed' AND date >= ?", today).toArray();
+    for (const u of this.instabaseUses()) {
+      if (u.date < today) continue;
+      const prev = addDays(u.date, -1), inNight = (s, d) => s.start <= d && d < s.end;
+      const hits = [
+        ...stays.filter((s) => (useStopsNight(u, r) && inNight(s, u.date)) || (useStopsPrevNight(u, r) && inNight(s, prev))),
+        ...days.filter((b) => b.date === u.date).map((b) => ({ label: `自社サイトの日帰り・ブロック ${b.name}（${b.date}）`, key: b.id })),
+      ];
+      for (const h of hits) {
+        const key = `ib_hit_${(await sha256Hex(`${u.uid}|${u.date}|${h.key}`)).slice(0, 24)}`;
+        if (this.metaGet(key)) continue;
+        const hm = (m) => `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
+        const text = `インスタベースの予約と、ほかの予約が重なっています。どちらかの調整をお願いします。\n\nインスタベース: ${u.date} ${hm(u.from)}〜${hm(u.to)}\n重なっている予約: ${h.label}`;
+        await this.staffMail(`【至急】予約が重なっています（${u.date}）`, text);
+        this.metaSet(key, Date.now());
+        await this.notify(`【至急】${text}`);
+      }
+    }
+  }
+
   // ------------------------------------------------------------ 空き状況
   async computeDays({ forceAirhost = false } = {}) {
     const c = this.cfg;
@@ -1863,6 +2042,7 @@ export class BookingStore extends DurableObject {
     const span = Math.max(c.WINDOW_DAYS, Math.round((toUtcMs(last) - toUtcMs(today)) / 86400000));
     const own = this.ownOccupancy();
     const blocks = [...events, ...own.stays]; // 他サイトの宿泊と、このサイトで受けた宿泊
+    for (const u of this.instabaseUses()) own.days.add(u.date); // インスタベースの時間貸しは、日帰りと同じく前後の日も空ける
     const days = [];
     for (let i = 0; i <= span; i++) {
       const date = addDays(today, i);
@@ -1922,6 +2102,7 @@ export class BookingStore extends DurableObject {
     const events = await this.airhostEvents({ maxAgeMs: forceAirhost ? 0 : 5 * 60000 });
     const own = this.ownOccupancy();
     const blocks = [...events, ...own.stays];
+    const ibUses = this.instabaseUses(), ibNights = this.instabaseNights(ibUses), ibDays = new Set(ibUses.map((u) => u.date));
     // 受付範囲の最終日が入っている月の末日まで見せる（その先は「受付前」）
     const edge = addDays(today, c.STAY_WINDOW_DAYS);
     const last = new Date(Date.UTC(+edge.slice(0, 4), +edge.slice(5, 7), 0)).toISOString().slice(0, 10);
@@ -1933,11 +2114,11 @@ export class BookingStore extends DurableObject {
       if (i < c.STAY_MIN_LEAD_DAYS) status = "closed";
       else if (i > c.STAY_WINDOW_DAYS) status = "upcoming";
       // 宿泊が入っている夜、または日帰り（当日・翌日）と重なる夜は満室
-      else if (blocks.some((ev) => ev.start <= date && date < ev.end) || own.days.has(date) || own.days.has(addDays(date, 1))) status = "full";
+      else if (blocks.some((ev) => ev.start <= date && date < ev.end) || own.days.has(date) || own.days.has(addDays(date, 1)) || ibNights.has(date)) status = "full";
       const season = STAY_SEASONS.find((x) => x.from <= date && date <= x.to);
       // アーリーチェックインを選べるのは、前日に宿泊も日帰りも入っていない日だけ（清掃の時間を確保するため）
       const prev = addDays(date, -1);
-      const earlyOk = !blocks.some((ev) => ev.start <= prev && prev < ev.end) && !own.days.has(prev);
+      const earlyOk = !blocks.some((ev) => ev.start <= prev && prev < ev.end) && !own.days.has(prev) && !ibDays.has(prev) && !ibDays.has(date);
       nights.push({ date, dow: dowOf(date), holiday: HOLIDAYS.has(date), peak: isStayPeak(date), seasonRate: season ? season.rate : 0, status, earlyOk });
     }
     return { today, nights };
@@ -2030,6 +2211,9 @@ export class BookingStore extends DurableObject {
     if (this.sql.exec("SELECT COUNT(*) AS n FROM bookings WHERE status='pending' AND pay_info IS NULL AND ip_hash=?", ipHash).one().n >= 3) {
       return json({ ok: false, error: "too_many", message: "お手続き中のご予約があります。しばらくしてからお試しください。" }, 429);
     }
+
+    // 直前にインスタベースの予約を読み直す（時間がかかるときは、最後に読み取った内容で進める）
+    if (this.instabaseOn()) await Promise.race([this.syncInstabase(), new Promise((r) => setTimeout(r, 8000))]);
 
     // 直前に AirHost の最新カレンダーで再確認
     let open = false, today, earlyOk = true;
@@ -2386,6 +2570,21 @@ export class BookingStore extends DurableObject {
         "END:VEVENT",
       );
     }
+    // インスタベース（時間貸し）の予約: 宿泊を止める夜だけを出す
+    for (const night of [...this.instabaseNights()].sort()) {
+      if (night < addDays(todayJst(), -10)) continue;
+      out.push(
+        "BEGIN:VEVENT",
+        `UID:IB${night.replace(/-/g, "")}@dayuse.koma-house.com`,
+        `DTSTAMP:${stamp(toUtcMs(night))}`,
+        `DTSTART;VALUE=DATE:${night.replace(/-/g, "")}`,
+        `DTEND;VALUE=DATE:${addDays(night, 1).replace(/-/g, "")}`,
+        "SUMMARY:KOMA HOUSE 時間貸し（インスタベース）",
+        "STATUS:CONFIRMED",
+        "TRANSP:OPAQUE",
+        "END:VEVENT",
+      );
+    }
     out.push("END:VCALENDAR");
     return new Response(out.join("\r\n") + "\r\n", { headers: { "content-type": "text/calendar; charset=utf-8", "cache-control": "no-store" } });
   }
@@ -2676,10 +2875,21 @@ export class BookingStore extends DurableObject {
     // 予約が入っている夜（AirHost 側の予約と、このサイトで受けた予約）。販売停止の期間からは除く
     const taken = [...reservations.map((r) => [r.start, r.end]),
       ...this.sql.exec("SELECT date,kind,nights FROM bookings WHERE status='confirmed' AND date >= ?", addDays(today, -10)).toArray()
-        .map((r) => (r.kind === "stay" ? [r.date, addDays(r.date, r.nights)] : [addDays(r.date, -1), addDays(r.date, 1)]))];
+        .map((r) => (r.kind === "stay" ? [r.date, addDays(r.date, r.nights)] : [addDays(r.date, -1), addDays(r.date, 1)])),
+      ...[...this.instabaseNights()].map((d) => [d, addDays(d, 1)])];
     const stops = stoppedRanges(rows.filter((r) => r.type === "block").map((r) => [r.start, r.end]), taken, today)
       .map(([start, end]) => ({ type: "block", start, end, last: addDays(end, -1), nights: Math.round((toUtcMs(end) - toUtcMs(start)) / 86400000) }));
     return [...reservations, ...stops].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
+  }
+
+  // 管理ページに出す、インスタベース（時間貸し）の予約と連携の状態
+  instabaseStatus() {
+    if (!this.cfg.INSTABASE_SYNC) return null;
+    const today = todayJst();
+    return {
+      ready: this.instabaseOn(), okAt: Number(this.metaGet("ib_ok_at") || 0), error: this.metaGet("ib_error") || "", openDays: this.cfg.INSTABASE_OPEN_DAYS,
+      uses: this.instabaseRows().flatMap((r) => splitUses(r.start_ms, r.end_ms).map((u) => ({ ...u, title: r.title }))).filter((u) => u.date >= today),
+    };
   }
 
   // 管理ページに出す、公開の状態と確認用URL
@@ -2755,7 +2965,7 @@ export class BookingStore extends DurableObject {
           airhost = events.filter((e) => e.end >= todayJst()).length;
         }
       } catch (_) { airhost = "error"; }
-      return json({ ok: true, bookings: rows, airhost: airhostList, status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, keyEnv: this.cfg.KEY_ENV, payTypes: this.payLabels(this.cfg.PAY_TYPES), publish: this.publishStatus(), googlePay: this.googlePayStatus(), applePay: this.applePayStatus(), airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { ...this.lockStatus(), feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
+      return json({ ok: true, bookings: rows, airhost: airhostList, instabase: this.instabaseStatus(), status: { ready: this.ready(), mode: this.cfg.FINCODE_ENV, keyEnv: this.cfg.KEY_ENV, payTypes: this.payLabels(this.cfg.PAY_TYPES), publish: this.publishStatus(), googlePay: this.googlePayStatus(), applePay: this.applePayStatus(), airhostEvents: airhost, fincodeKey: Boolean(this.env.FINCODE_SECRET_KEY), notify: Boolean(this.env.NOTIFY_WEBHOOK_URL), mail: this.mailReady(), remindHour: this.cfg.REMIND_HOUR }, lock: { ...this.lockStatus(), feedUrl: `${this.cfg.SITE_ORIGIN}/dayuse/api/lock.ics?k=${this.lockFeedKey()}`, leadMin: this.cfg.LOCK_LEAD_MIN, trailMin: this.cfg.LOCK_TRAIL_MIN }, stay: { checkinHour: this.cfg.STAY_CHECKIN_HOUR, checkoutHour: this.cfg.STAY_CHECKOUT_HOUR } });
     }
     if (path === "/admin/roster" && request.method === "GET") {
       const b = this.get(new URL(request.url).searchParams.get("id") || "");
@@ -2875,5 +3085,9 @@ export default {
       return env.ASSETS.fetch(isAssoc ? new Request(new URL(APPLE_ASSOCIATION, url), { method: request.method === "HEAD" ? "HEAD" : "GET" }) : request);
     }
     return env.ASSETS.fetch(request);
+  },
+  // 定期実行（wrangler.jsonc の triggers）: インスタベースとの空き状況の連携
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(env.BOOKINGS.get(env.BOOKINGS.idFromName("koma-house")).fetch("https://internal/dayuse/api/_instabase").then((r) => r.text()));
   },
 };
