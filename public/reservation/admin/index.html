@@ -86,6 +86,22 @@
     </table>
   </div>
 
+  <div id="ib-box" class="hide">
+    <h2>インスタベース（時間貸し）の予約</h2>
+    <p id="ib-note"></p>
+    <p class="muted" id="ib-rule"></p>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>利用日</th><th>時間</th><th>予約の内容</th></tr></thead>
+        <tbody id="ib-rows"></tbody>
+      </table>
+    </div>
+    <details class="small muted"><summary>連携の設定（オーナー用）</summary>
+      <p>contact@ の Google Apps Script（tools/instabase-calendar.gs）のスクリプト プロパティ「SITE_URL」に、次のURLを登録します。予約の読み書きができる鍵を含むため、ほかには渡さないでください。</p>
+      <p><code id="ib-url" style="word-break:break-all"></code></p>
+    </details>
+  </div>
+
   <h2>AirHost 側の予約と販売停止</h2>
   <p class="muted">AirHost のカレンダーから読み込んだ、今後の宿泊と、予約は入っていないが販売を止めている期間です。販売停止の期間も、最後の夜の翌日をチェックアウト（清掃）の日として表示します。予約元は、予約番号の形から判定しています（HM＋英数字8桁＝Airbnb、数字10桁＝Booking.com、英数字8桁＝じゃらん、R＋数字9桁＝AirHost の予約ページ・手入力）。それ以外の形は「不明」と表示します。名簿や暗証番号の状況は AirHost でご確認ください。</p>
   <div class="tablewrap">
@@ -193,6 +209,22 @@
             if (e.type === "block") return head + "<td><strong>販売停止</strong><span class='muted'>（予約なし）</span></td><td></td><td></td><td></td></tr>";
             return head + "<td>" + (e.channel === "不明" ? "<span class='muted'>不明</span>" : esc(e.channel)) + "</td><td>" + esc(e.name) + "</td><td class='num'>" + (e.guests == null ? "" : e.guests + "名") + "</td><td class='small'>" + esc(e.code) + "</td></tr>";
           }).join("");
+      // インスタベース（時間貸し）の予約と、連携の状態
+      $("ib-box").classList.toggle("hide", !d.instabase);
+      if (d.instabase) {
+        var ib = d.instabase, ibt = ib.okAt ? new Date(ib.okAt + 9 * 3600000) : null;
+        var ihm = function (m) { return Math.floor(m / 60) + ":" + ("0" + (m % 60)).slice(-2); };
+        var stale = !ib.okAt || Date.now() - ib.okAt > ib.alertHours * 3600000;
+        $("ib-note").innerHTML = (!ib.okAt ? "<span class='muted'>まだ連携していません。</span>" : ib.error || !ib.ready || stale ? "<span class='ng'>連携が止まっています</span>" + (ib.error ? "（" + esc(ib.error) + "）" : "") : "<span class='ok'>連携中</span>") +
+          (ibt ? "　最後の更新: " + (ibt.getUTCMonth() + 1) + "/" + ibt.getUTCDate() + " " + ibt.getUTCHours() + ":" + ("0" + ibt.getUTCMinutes()).slice(-2) : "");
+        $("ib-rule").textContent = "インスタベースがカレンダーに書き込んだ予約が、数分で表示されます。時間貸しは利用日の" + ib.openDays + "日前から受け付けます。チェックアウトの日と、前日に利用があった日は14時からで、チェックインの日は受け付けません。";
+        $("ib-url").textContent = ib.url;
+        $("ib-rows").innerHTML = !ib.uses.length ? "<tr><td colspan='3' class='muted'>今後の予約はありません。</td></tr>"
+          : ib.uses.map(function (u) {
+              return "<tr><td>" + dj(u.date) + "</td><td class='num'>" + (u.from === 0 && u.to === 1440 ? "終日" : ihm(u.from) + "〜" + ihm(u.to)) + "</td><td>" + esc(u.title) +
+                (u.detail ? "<div class='small muted' style='white-space:pre-wrap;word-break:break-word'>" + esc(u.detail.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, "")) + "</div>" : "") + "</td></tr>";
+            }).join("");
+      }
       if (d.lock) {
         lockMode = d.lock.mode;
         $("lock-mode").textContent = d.lock.mode === "api"
