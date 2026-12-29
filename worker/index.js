@@ -86,9 +86,8 @@ const DEFAULTS = {
   LOCK_LEAD_MIN: 30, // 暗証番号は利用開始の30分前から有効（10:00開始なら 9:30）
   LOCK_TRAIL_MIN: 30, // 暗証番号は利用終了の30分後まで有効（22:00終了なら 22:30）
   // インスタベース（時間貸し）
-  INSTABASE_OPEN_DAYS: 7, // 夜の宿泊が空いている日は、利用日の7日前から受け付ける（それまでは宿泊の販売を優先）
+  INSTABASE_OPEN_DAYS: 7, // 利用日の7日前から受け付ける（それまでは宿泊の販売を優先）。チェックインの日は受け付けない
   INSTABASE_READY_HOUR: 14, // チェックアウトの日や、前日に利用があった日は、清掃が終わる14時から
-  INSTABASE_MORNING_END_HOUR: 12, // チェックインの日は12時まで
   INSTABASE_DAYS: 40, // 何日先まで受付不可の時間を書き込むか（インスタベースの予約可能期間 1か月より長くする）
   INSTABASE_ALERT_HOURS: 3, // 連携がこの時間止まったら事務に知らせる
   STAY_WINDOW_DAYS: 180, // 宿泊は180日先のチェックインまで受付
@@ -373,10 +372,9 @@ export const stayBlocksDay = (ev, ymd) => ev.start <= ymd && ymd <= ev.end;
 
 // ---------------------------------------------------------------- インスタベース（時間貸し）
 // 時刻は、その日の0時からの分。use = { date, from, to }（1日ごと）
-// 利用と清掃の都合で、その日の前夜・当夜の宿泊を止める必要があるか
-//   前夜: 清掃が終わる時刻（14時）より前に始まるとき。当夜: 午前の部（12時まで）より後まで使うとき
+// 時間貸しのある日は、その夜の宿泊を止める（チェックインの日に時間貸しの清掃が重ならないように）。
+// 清掃が終わる時刻（14時）より前に始まるときは、前夜の宿泊も止める
 export const useStopsPrevNight = (u, r) => u.from < r.readyMin;
-export const useStopsNight = (u, r) => u.to > r.morningEndMin;
 // 開始・終了（ミリ秒）を、日本時間の1日ごとの利用に分ける
 export const splitUses = (startMs, endMs) => {
   const out = [];
@@ -389,27 +387,23 @@ export const splitUses = (startMs, endMs) => {
   return out;
 };
 // インスタベースで受け付けない時間を、日ごとに返す。{ date, from, to } の並び（同じ日に2つあることもある）
-//   nightTaken(ymd): その夜に宿泊・販売停止が入っているか／earlyIn(ymd): その日に14時より早いチェックインがあるか
+//   nightTaken(ymd): その夜に宿泊・販売停止が入っているか
 //   dayUse(ymd): 自社サイトの日帰り・手動ブロックがあるか／uses: インスタベースの予約
-//   r = { days: 何日先まで作るか, openDays: 夜が空いている日を何日前から受けるか, readyMin, morningEndMin }
-export const instabaseClosed = ({ today, nightTaken, earlyIn, dayUse, uses, r }) => {
+//   r = { days: 何日先まで作るか, openDays: 何日前から受けるか, readyMin: 清掃が終わる時刻 }
+export const instabaseClosed = ({ today, nightTaken, dayUse, uses, r }) => {
   const byDay = new Map();
   for (const u of uses) byDay.set(u.date, [...(byDay.get(u.date) || []), u]);
   const at = (d) => byDay.get(d) || [];
   const out = [];
   for (let i = 0; i <= r.days; i++) {
     const d = addDays(today, i), prevDay = addDays(d, -1), nextDay = addDays(d, 1);
-    const prev = nightTaken(prevDay), cur = nightTaken(d);
-    // 終日: 連泊の途中・入れ替わりの日、日帰りやインスタベースの予約がある日（1日1組）、早いチェックインの日、夜が空いていてまだ受付前の日
-    let all = (prev && cur) || dayUse(d) || at(d).length > 0 || (cur && earlyIn(d)) || (!cur && i > r.openDays);
-    // 午前（清掃が終わる14時まで）: チェックアウトの日、前日の夕方以降に利用があった日
-    const morning = prev || dayUse(prevDay) || at(prevDay).some((u) => useStopsNight(u, r));
-    // 午後（12時から）: チェックインの日、翌日の朝から利用がある日（前日のうちに清掃するため）
-    const evening = cur || dayUse(nextDay) || at(nextDay).some((u) => useStopsPrevNight(u, r));
-    if (morning && evening) all = true;
+    // 終日: まだ受付前の日、チェックインの日・連泊の途中、日帰りやインスタベースの予約がある日（1日1組）、
+    //       翌日の14時より前から利用がある日（前日の夜に清掃できないため）
+    const all = i > r.openDays || nightTaken(d) || dayUse(d) || at(d).length > 0 || dayUse(nextDay) || at(nextDay).some((u) => useStopsPrevNight(u, r));
+    // 清掃が終わる14時まで: チェックアウトの日、前日に利用があった日
+    const morning = nightTaken(prevDay) || dayUse(prevDay) || at(prevDay).length > 0;
     if (all) out.push({ date: d, from: 0, to: 1440 });
     else if (morning) out.push({ date: d, from: 0, to: r.readyMin });
-    else if (evening) out.push({ date: d, from: r.morningEndMin, to: 1440 });
   }
   return out;
 };
@@ -1913,7 +1907,7 @@ export class BookingStore extends DurableObject {
   instabaseOn() { return this.cfg.INSTABASE_SYNC && this.mailReady() && Boolean(this.env.AIRHOST_ICAL_URL); }
   instabaseRules() {
     const c = this.cfg;
-    return { days: c.INSTABASE_DAYS, openDays: c.INSTABASE_OPEN_DAYS, readyMin: c.INSTABASE_READY_HOUR * 60, morningEndMin: c.INSTABASE_MORNING_END_HOUR * 60 };
+    return { days: c.INSTABASE_DAYS, openDays: c.INSTABASE_OPEN_DAYS, readyMin: c.INSTABASE_READY_HOUR * 60 };
   }
   instabaseRows() {
     if (!this.instabaseOn()) return [];
@@ -1924,7 +1918,7 @@ export class BookingStore extends DurableObject {
   instabaseNights(uses = this.instabaseUses()) {
     const r = this.instabaseRules(), set = new Set();
     for (const u of uses) {
-      if (useStopsNight(u, r)) set.add(u.date);
+      set.add(u.date);
       if (useStopsPrevNight(u, r)) set.add(addDays(u.date, -1));
     }
     return set;
@@ -1969,10 +1963,9 @@ export class BookingStore extends DurableObject {
     if (events) {
       const own = this.ownOccupancy();
       const stays = [...events, ...own.stays], uses = this.instabaseUses();
-      const early = new Set(this.sql.exec(`SELECT date FROM bookings WHERE kind='stay' AND early_hours > 0 AND status IN ${ACTIVE}`).toArray().map((x) => x.date));
       closed = instabaseClosed({
         today, uses, r: this.instabaseRules(),
-        nightTaken: (d) => stays.some((e) => e.start <= d && d < e.end), earlyIn: (d) => early.has(d), dayUse: (d) => own.days.has(d),
+        nightTaken: (d) => stays.some((e) => e.start <= d && d < e.end), dayUse: (d) => own.days.has(d),
       }).map((x) => [ms(x.date, x.from), ms(x.date, x.to)]);
     }
     const from = ms(today, 0), to = ms(addDays(today, c.INSTABASE_DAYS + 30), 0);
@@ -2017,7 +2010,7 @@ export class BookingStore extends DurableObject {
       if (u.date < today) continue;
       const prev = addDays(u.date, -1), inNight = (s, d) => s.start <= d && d < s.end;
       const hits = [
-        ...stays.filter((s) => (useStopsNight(u, r) && inNight(s, u.date)) || (useStopsPrevNight(u, r) && inNight(s, prev))),
+        ...stays.filter((s) => inNight(s, u.date) || (useStopsPrevNight(u, r) && inNight(s, prev))),
         ...days.filter((b) => b.date === u.date).map((b) => ({ label: `自社サイトの日帰り・ブロック ${b.name}（${b.date}）`, key: b.id })),
       ];
       for (const h of hits) {
