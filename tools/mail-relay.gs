@@ -64,6 +64,7 @@ function toHtml(text) {
 
 // 権限の承認と、カレンダーの用意（エディタから1回だけ実行する）
 function setup() {
+  ScriptApp.requireAllScopes(ScriptApp.AuthMode.FULL); // 足りない権限があれば、承認の画面を出す
   MailApp.getRemainingDailyQuota();
   var cal = getCalendar('インスタベース連携');
   Logger.log('カレンダー「' + cal.getName() + '」を使えます（' + Session.getEffectiveUser().getEmail() + '）');
