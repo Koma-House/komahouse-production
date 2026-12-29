@@ -16,6 +16,8 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BookingStore"] }],
   // Apple Pay の店舗の確認で Apple に提示する証明書（Merchant Identity）。Cloudflare に登録済みの証明書のID
   "mtls_certificates": [{ "binding": "APPLE_PAY_CERT", "certificate_id": "9e5880ba-8737-48b0-9349-7e89f5766815" }],
+  // 10分ごとに、インスタベース（時間貸し）との空き状況の連携を行う
+  "triggers": { "crons": ["*/10 * * * *"] },
   "vars": {
     // fincode の接続先は、Cloudflare に入れたシークレットキーの種類（テスト用は m_test_ で始まる。それ以外は本番用）で自動的に決まる。
     // FINCODE_ENV は、キーの種類を判別できないときにだけ使う予備の指定
@@ -37,6 +39,8 @@
     "GOODS_OPEN": "0",
     // RemoteLOCK API 連携: 玄関の錠（KOMA HOUSE・WEST E06）のデバイスID。空にすると iCal 連携に戻る。Client ID・Secret は Cloudflare のシークレットに登録
     "REMOTELOCK_DEVICE_ID": "f6ccd6c7-f304-4dcf-bffe-142a8106deea",
+    // インスタベース（時間貸し）との連携。info@ の Google カレンダー「インスタベース連携」を間に置く。"0" で止まる
+    "INSTABASE_SYNC": "1",
     "SITE_ORIGIN": "https://koma-house.com"
   }
 }
